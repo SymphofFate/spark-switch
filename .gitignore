@@ -1,0 +1,25 @@
+# 编译产物
+/bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# 测试与覆盖率产物
+*.test
+*.out
+coverage.html
+
+# 本地环境文件（真实密钥不要提交到仓库）
+.env
+.env.*
+
+# 本地构建缓存
+.cache/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*~

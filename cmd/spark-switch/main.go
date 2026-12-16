@@ -1,0 +1,67 @@
+// Command spark-switch 是 AI 中转站的入口程序。
+//
+// M0 阶段只做三件事：读取配置、启动 HTTP 服务、响应 /healthz。
+// 后续的代理、路由、计费能力会以 internal 包的形式挂到这个进程里，
+// 现在先把“一个服务如何可靠地启动和退出”这套骨架搭好。
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"spark-switch/internal/config"
+	"spark-switch/internal/logging"
+	"spark-switch/internal/server"
+)
+
+// main 只保留“最后一道错误出口”。
+//
+// 真正的启动逻辑放在 run() 里并返回 error，好处是：
+//  1. 错误可以一路用 %w 包装，保留调用链；
+//  2. 未来可以写集成测试直接调用 run()，而不是在测试里调用 os.Exit；
+//  3. os.Exit 会跳过 defer，所以只在 main 里调用一次。
+func main() {
+	if err := run(); err != nil {
+		// 走到这里时 logger 可能还没创建（例如配置本身解析失败），
+		// 因此使用 slog 的默认 logger 把错误写到 stderr。
+		slog.Error("spark-switch 启动失败", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	// 1. 加载配置。配置错误属于启动期错误，应当立即失败，
+	//    不要带着不完整/错误的配置把服务启动起来。
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("加载配置: %w", err)
+	}
+
+	// 2. 创建结构化日志器。之后所有日志都通过 logger 输出，
+	//    这样日志字段是结构化的，后续接入日志系统时不需要改业务代码。
+	logger := logging.New(cfg.LogLevel)
+	logger.Info("配置加载完成", "addr", cfg.HTTPAddr, "log_level", cfg.LogLevel.String())
+
+	// 3. 把系统信号转换成 context 的取消信号。
+	//
+	// signal.NotifyContext 是 Go 里处理优雅退出的推荐方式：
+	//   - os.Interrupt      对应 Ctrl+C（Windows 与 Unix 都有）
+	//   - syscall.SIGTERM   对应 kill/容器停止信号（Windows 上用于兼容）
+	// 收到信号后 ctx.Done() 被关闭，server.Run 监听到取消就会开始优雅关闭。
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop() // 程序退出时释放信号监听资源
+
+	// 4. 组装并启动 HTTP 服务。New 只做组装，Run 才真正监听端口。
+	srv := server.New(cfg, logger)
+	logger.Info("HTTP 服务启动", "addr", cfg.HTTPAddr)
+	if err := srv.Run(ctx); err != nil {
+		return fmt.Errorf("运行 HTTP 服务: %w", err)
+	}
+
+	logger.Info("服务已退出")
+	return nil
+}
