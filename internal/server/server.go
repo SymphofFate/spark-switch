@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"time"
 
+	"spark-switch/internal/auth"
 	"spark-switch/internal/config"
 )
 
@@ -27,11 +28,11 @@ type Server struct {
 //
 // 注意：New 只“组装”，不“启动”。真正监听端口的是 Run。
 // 这样测试可以只测 handler，而不会占用真实端口。
-func New(cfg config.Config, logger *slog.Logger) *Server {
+func New(cfg config.Config, logger *slog.Logger, authenticator *auth.Authenticator) *Server {
 	return &Server{
 		httpServer: &http.Server{
 			Addr:    cfg.HTTPAddr,
-			Handler: NewHandler(logger),
+			Handler: NewHandler(logger, authenticator),
 
 			// ReadHeaderTimeout：限制客户端把“请求头”发完的时间，
 			// 用来防御慢速请求攻击（Slowloris）。这是 net/http 官方建议必须设置的。
@@ -53,15 +54,24 @@ func New(cfg config.Config, logger *slog.Logger) *Server {
 // NewHandler 返回 HTTP 路由。
 //
 // 单独暴露出来，测试可以直接用 httptest 调用它，不需要真的监听端口。
-func NewHandler(logger *slog.Logger) http.Handler {
+// authenticator 会被注入到 /v1/ 业务路由组的鉴权中间件中。
+func NewHandler(logger *slog.Logger, authenticator *auth.Authenticator) http.Handler {
 	mux := http.NewServeMux()
 
 	// Go 1.22 起，ServeMux 支持“方法 + 路径”模式：
 	// 这个写法只匹配 GET /healthz；其他方法由标准库自动返回 405 Method Not Allowed。
+	// 健康检查属于运维探针，不要求 API Key，方便容器/Docker/k8s 探活。
 	mux.HandleFunc("GET /healthz", handleHealthz)
 
+	// 业务 API 路由组：所有 /v1/ 请求先经过 requireAPIKey 中间件，再进入 apiMux。
+	// 以后新增 /v1/chat/completions 等接口时，只要注册到 apiMux 上，就自动受保护。
+	apiMux := http.NewServeMux()
+	apiMux.HandleFunc("GET /v1/ping", handlePing)
+	mux.Handle("/v1/", requireAPIKey(authenticator)(apiMux))
+
 	// 中间件从外到内包裹 mux：
-	// 请求先进入 accessLog，再由它调用 mux 里匹配到的 handler。
+	// 请求先进入 accessLog，再由它调用 mux 里匹配到的 handler；
+	// /v1/ 的请求还会再经过一层 requireAPIKey。
 	return accessLog(logger)(mux)
 }
 
@@ -86,6 +96,14 @@ func handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	// json.NewEncoder 把结构体直接写到 ResponseWriter。
 	// 编码失败在这里几乎不可能发生（结构体只有固定字段），所以按惯例忽略错误；
 	// 真实业务里如果响应内容可能编码失败，必须记录日志并返回 500。
+	_ = json.NewEncoder(w).Encode(healthResponse{Status: "ok"})
+}
+
+// handlePing 是 /v1/ 业务路由组下的调试接口，用来验证 API Key 鉴权是否生效。
+// 它和后续的业务接口一样会先经过 requireAPIKey 中间件，只有携带合法 Key 才能访问。
+func handlePing(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(healthResponse{Status: "ok"})
 }
 

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"spark-switch/internal/auth"
 	"spark-switch/internal/config"
 )
 
@@ -21,7 +22,8 @@ func discardLogger() *slog.Logger {
 }
 
 func TestHealthz(t *testing.T) {
-	handler := NewHandler(discardLogger())
+	// 健康检查不需要 API Key；这里仍然注入一个可用鉴权器，验证 /healthz 不受鉴权中间件影响。
+	handler := NewHandler(discardLogger(), auth.New("test-key"))
 
 	// httptest.NewRequest + httptest.NewRecorder 是测试 handler 的标准组合：
 	// 构造请求、记录响应，全程不占用真实端口。
@@ -47,7 +49,7 @@ func TestHealthz(t *testing.T) {
 }
 
 func TestHealthzMethodNotAllowed(t *testing.T) {
-	handler := NewHandler(discardLogger())
+	handler := NewHandler(discardLogger(), auth.New("test-key"))
 
 	req := httptest.NewRequest(http.MethodPost, "/healthz", nil)
 	rec := httptest.NewRecorder()
@@ -77,7 +79,7 @@ func TestRunStopsOnContextCancel(t *testing.T) {
 	srv := New(config.Config{
 		HTTPAddr:        addr,
 		ShutdownTimeout: 2 * time.Second,
-	}, discardLogger())
+	}, discardLogger(), auth.New("test-key"))
 
 	// Run 是阻塞调用，放到 goroutine 里运行，用 channel 接收它的返回值。
 	ctx, cancel := context.WithCancel(context.Background())

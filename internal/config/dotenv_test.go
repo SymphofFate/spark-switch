@@ -97,12 +97,14 @@ func TestLoadDotEnvFeedsConfig(t *testing.T) {
 	unsetEnv(t, EnvHTTPAddr)
 	unsetEnv(t, EnvLogLevel)
 	unsetEnv(t, EnvLogFile)
+	unsetEnv(t, EnvAPIKey)
 	unsetEnv(t, EnvShutdownTimeout)
 
 	path := writeEnvFile(t,
 		"SPARK_HTTP_ADDR=127.0.0.1:19090\n"+
 			"SPARK_LOG_LEVEL=debug\n"+
 			"SPARK_LOG_FILE=logs/test.log\n"+
+			"SPARK_API_KEY=AbCdEf1234567890\n"+
 			"SPARK_SHUTDOWN_TIMEOUT=2s\n",
 	)
 
@@ -123,6 +125,7 @@ func TestLoadDotEnvFeedsConfig(t *testing.T) {
 		HTTPAddr:        "127.0.0.1:19090",
 		LogLevel:        slog.LevelDebug,
 		LogFile:         "logs/test.log",
+		APIKey:          "AbCdEf1234567890",
 		ShutdownTimeout: 2 * time.Second,
 	}
 	if cfg != want {

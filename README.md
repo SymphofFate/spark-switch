@@ -2,7 +2,7 @@
 
 一个用 Go 从零实现的 AI 中转站（AI API 网关）。目标是把多个上游模型服务的请求统一成一套 API，并逐步支持渠道路由、计费、限流与可观测性。
 
-当前进度：**M0 工程骨架**（配置、日志、健康检查、优雅退出），支持本地 `.env` 配置与可选的日志文件输出。M1 将实现单上游流式代理。
+当前进度：**M0 工程骨架**（配置、日志、健康检查、优雅退出），支持本地 `.env` 配置、可选的日志文件输出，以及开发阶段的 API Key 鉴权。M1 将实现单上游流式代理。
 
 ## 目录结构
 
@@ -12,6 +12,7 @@
 │   └── spark-switch/
 │       └── main.go          # 程序入口：加载 .env/配置、创建日志、启动服务、等待退出信号
 ├── internal/
+│   ├── auth/                # API Key 校验（当前为配置中的固定 Key）
 │   ├── config/              # 环境变量与 .env 配置的读取与校验
 │   ├── logging/             # 结构化日志（log/slog）的创建
 │   ├── server/              # 路由、中间件、HTTP 超时、优雅关闭
@@ -27,7 +28,7 @@
 
 - `cmd/` 下每个子目录是一个可执行程序，只做“组装和启动”；以后如果加管理命令，可以再建 `cmd/spark-admin`。
 - `internal/` 是 Go 的特殊目录：它下面的包只能被本项目导入，避免外部代码依赖内部实现。
-- 依赖方向是：`cmd` → `server` → `provider` / `store`，业务包不反过来依赖 HTTP 层。
+- 依赖方向是：`cmd` → `server` → `auth` / `provider` / `store`，业务包不反过来依赖 HTTP 层。
 
 ## 环境要求
 
@@ -37,14 +38,18 @@
 ## 快速开始
 
 ```powershell
-# 可选：基于模板创建本地配置；不创建 .env 也能运行，会使用默认值
+# 基于模板创建本地配置（模板中包含本地联调用的固定 API Key）
 Copy-Item .env.example .env
 
 # 在项目根目录启动服务
 go run ./cmd/spark-switch
 
-# 另开一个终端检查健康状态
+# 另开一个终端检查健康状态（不需要 API Key）
 curl.exe http://localhost:8080/healthz
+# 期望输出：{"status":"ok"}
+
+# 调用受保护的调试接口，需要携带 API Key
+curl.exe -H "Authorization: Bearer h0B1AXN34yUmK4xr" http://localhost:8080/v1/ping
 # 期望输出：{"status":"ok"}
 ```
 
@@ -63,6 +68,7 @@ curl.exe http://localhost:8080/healthz
 | `SPARK_HTTP_ADDR` | `:8080` | HTTP 监听地址 |
 | `SPARK_LOG_LEVEL` | `info` | 日志级别：debug / info / warn / error |
 | `SPARK_LOG_FILE` | 空（只输出控制台） | 可选，日志文件路径；非空时控制台和文件同时输出 |
+| `SPARK_API_KEY` | 空（`/v1` 请求全部 401） | 调用业务 API 的访问 Key；当前开发阶段固定值见下方“API 鉴权” |
 | `SPARK_SHUTDOWN_TIMEOUT` | `10s` | 优雅关闭最长等待时间 |
 
 ### 本地开发：使用 `.env`
@@ -119,6 +125,54 @@ SPARK_LOG_FILE=logs/spark-switch.log
 - 日志文件无法打开（例如目录无权限）时启动会直接失败，避免“以为在落盘，其实没有”；
 - 日志按行追加写入没有加锁，同一台机器上多个进程同时写同一个文件可能导致行交错，生产环境应由单一进程/日志系统负责。
 
+## API 鉴权（开发阶段）
+
+当前还没有用户表和数据库，先用一把固定的开发用 API Key 保护所有 `/v1/` 业务接口。
+
+**当前固定 Key：**
+
+```text
+h0B1AXN34yUmK4xr
+```
+
+- 长度 16 位，由大小写字母和数字组成，使用 `crypto/rand` 生成；
+- 请求时放在请求头：`Authorization: Bearer h0B1AXN34yUmK4xr`；
+- 生效范围是 `/v1/` 及其下所有路由（当前只有调试接口 `GET /v1/ping`），以后新增的 `/v1/...` 接口也会自动经过鉴权；
+- `/healthz` 是运维探针，不需要 API Key；
+- 如果没有配置 `SPARK_API_KEY`，启动日志会打印告警，所有 `/v1/` 请求一律返回 401（fail closed）。
+
+> 这把 Key 只是开发联调用固定值，已经公开在 README 和 `.env.example` 中，**不能用于生产**。接入用户与数据库后，应改为每个用户独立的 Key，并支持吊销、额度与限流；生产环境通过部署平台的 Secret 注入真实 Key。
+
+调用示例：
+
+```powershell
+# 健康检查：不需要 Key，返回 200
+curl.exe http://localhost:8080/healthz
+
+# 不带 Key 调用业务接口：返回 401
+curl.exe -i http://localhost:8080/v1/ping
+
+# 错误的 Key：返回 401
+curl.exe -i -H "Authorization: Bearer wrong-key" http://localhost:8080/v1/ping
+
+# 正确的 Key：返回 200 和 {"status":"ok"}
+curl.exe -i -H "Authorization: Bearer h0B1AXN34yUmK4xr" http://localhost:8080/v1/ping
+```
+
+401 响应示例：
+
+```json
+{"error":"invalid or missing API key"}
+```
+
+实现说明：
+
+- `internal/auth`：`Authenticator` 负责 Key 校验，使用 `crypto/subtle.ConstantTimeCompare` 做常量时间比较，避免通过响应耗时推断 Key；
+- `internal/server/auth.go`：从 `Authorization` 头解析 `Bearer <key>`（Bearer 大小写不敏感），缺失、格式错误或 Key 不匹配时返回 401 JSON，并带 `WWW-Authenticate: Bearer` 响应头；
+- `internal/server/server.go`：鉴权中间件挂在 `/v1/` 路由组外层，后续 `POST /v1/chat/completions` 等接口只要注册在 `apiMux` 上，就会自动先校验 Key；
+- Key 不会写入日志，也不建议放在 URL 查询参数里（会被日志和代理记录），请始终使用请求头；
+- 当前只校验单把固定 Key，后续将在 `internal/auth` 中替换为数据库查询，HTTP 鉴权流程保持不变。
+
 ## 构建与测试
 
 ```powershell
@@ -135,14 +189,14 @@ go test -race ./...   # 需要 C 编译器（mingw-w64），没有时可先跳�
 - **配置分层**：`.env` 只负责补充环境变量，类型解析和校验集中在 `config.Load()`。
 - **context 控制生命周期**：`signal.NotifyContext` 把退出信号变成 `ctx.Done()`；优雅关闭使用新的 `context.WithTimeout`。
 - **goroutine + channel**：`server.Run` 把阻塞的 `ListenAndServe` 放进 goroutine，用 channel 传回错误。
-- **依赖从外部传入**：`New(cfg, logger)` 手工装配依赖，明确、可测试，暂时不需要 DI 框架。
+- **依赖从外部传入**：`New(cfg, logger, authenticator)` 手工装配依赖，明确、可测试，暂时不需要 DI 框架。
 - **多目标日志**：用 `io.MultiWriter` 同时写控制台和文件；用 `slog.Handler` 切换输出格式，日志调用处不用改。
-- **中间件是函数**：`accessLog(logger)(mux)` 返回一个新的 `http.Handler`，不依赖第三方框架。
+- **中间件是函数**：`accessLog(logger)(mux)`、`requireAPIKey(authenticator)(apiMux)` 都返回一个新的 `http.Handler`，不依赖第三方框架。
 - **测试不占端口**：用 `httptest` 直接调用 handler。
 
 ## 下一步（M1）
 
 1. 定义上游渠道模型与 OpenAI 兼容请求；
-2. 实现 `POST /v1/chat/completions` 的非流式转发；
+2. 实现 `POST /v1/chat/completions` 的非流式转发（注册到受鉴权保护的 `apiMux`）；
 3. 实现 SSE 流式转发，并处理客户端断开时的取消传播；
 4. 引入 mock 上游，补全 handler 测试。

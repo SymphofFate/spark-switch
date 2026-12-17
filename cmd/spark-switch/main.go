@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"spark-switch/internal/auth"
 	"spark-switch/internal/config"
 	"spark-switch/internal/logging"
 	"spark-switch/internal/server"
@@ -76,11 +77,20 @@ func run() error {
 		}
 	}()
 
+	// 3.1 用配置里的固定 Key 构建鉴权器。
+	// 当前没有用户表和数据库，因此只校验这一把 Key；
+	// 后续接入用户体系时，只需替换 Authenticator 的 Key 来源，HTTP 层的鉴权中间件不用改。
+	authenticator := auth.New(cfg.APIKey)
+	if !authenticator.HasKeys() {
+		logger.Warn("未配置 SPARK_API_KEY，所有 /v1 业务接口都会返回 401")
+	}
+
 	logger.Info("配置加载完成",
 		"addr", cfg.HTTPAddr,
 		"log_level", cfg.LogLevel.String(),
 		"log_file", cfg.LogFile,
 		"env_file_loaded", envFileLoaded,
+		"api_auth_enabled", authenticator.HasKeys(), // 只记录是否启用，绝不记录 Key 本身
 	)
 
 	// 4. 把系统信号转换成 context 的取消信号。
@@ -93,7 +103,7 @@ func run() error {
 	defer stop() // 程序退出时释放信号监听资源
 
 	// 5. 组装并启动 HTTP 服务。New 只做组装，Run 才真正监听端口。
-	srv := server.New(cfg, logger)
+	srv := server.New(cfg, logger, authenticator)
 	logger.Info("HTTP 服务启动", "addr", cfg.HTTPAddr)
 	if err := srv.Run(ctx); err != nil {
 		// 先通过配置好的 logger 记录一次，保证错误也会进入日志文件；

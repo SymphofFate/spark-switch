@@ -24,6 +24,9 @@ const (
 	EnvLogLevel = "SPARK_LOG_LEVEL"
 	// EnvLogFile 是可选的日志文件路径；为空表示只输出到控制台，非空时控制台和文件同时输出。
 	EnvLogFile = "SPARK_LOG_FILE"
+	// EnvAPIKey 是调用业务 API（/v1/...）时使用的访问 Key。
+	// 当前阶段使用配置中的固定值；后续接入用户体系后由数据库中的用户 Key 取代。
+	EnvAPIKey = "SPARK_API_KEY"
 	// EnvShutdownTimeout 是优雅关闭的最长等待时间，使用 Go 的时长格式，如 "10s"、"500ms"。
 	EnvShutdownTimeout = "SPARK_SHUTDOWN_TIMEOUT"
 )
@@ -36,6 +39,7 @@ type Config struct {
 	HTTPAddr        string
 	LogLevel        slog.Level
 	LogFile         string
+	APIKey          string
 	ShutdownTimeout time.Duration
 }
 
@@ -45,6 +49,7 @@ func Default() Config {
 		HTTPAddr:        ":8080",
 		LogLevel:        slog.LevelInfo,
 		LogFile:         "", // 默认只输出到控制台；需要落盘时配置 SPARK_LOG_FILE
+		APIKey:          "", // 默认不内置 Key；不配置时业务 API 会拒绝所有请求（fail closed）
 		ShutdownTimeout: 10 * time.Second,
 	}
 }
@@ -61,6 +66,10 @@ func Load() (Config, error) {
 	// 避免启动脚本里 export SPARK_HTTP_ADDR= 导致服务监听失败。
 	if v, ok := os.LookupEnv(EnvHTTPAddr); ok && v != "" {
 		cfg.HTTPAddr = v
+	}
+
+	if v, ok := os.LookupEnv(EnvAPIKey); ok && v != "" {
+		cfg.APIKey = strings.TrimSpace(v)
 	}
 
 	if v, ok := os.LookupEnv(EnvLogLevel); ok && v != "" {

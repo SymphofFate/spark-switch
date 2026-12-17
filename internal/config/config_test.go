@@ -15,6 +15,7 @@ func clearEnv(t *testing.T) {
 	t.Setenv(EnvHTTPAddr, "")
 	t.Setenv(EnvLogLevel, "")
 	t.Setenv(EnvLogFile, "")
+	t.Setenv(EnvAPIKey, "")
 	t.Setenv(EnvShutdownTimeout, "")
 }
 
@@ -38,6 +39,7 @@ func TestLoadOverrides(t *testing.T) {
 	t.Setenv(EnvHTTPAddr, "127.0.0.1:9090")
 	t.Setenv(EnvLogLevel, "DEBUG") // 验证大小写不敏感
 	t.Setenv(EnvLogFile, "logs/test.log")
+	t.Setenv(EnvAPIKey, "AbCdEf1234567890")
 	t.Setenv(EnvShutdownTimeout, "3s")
 
 	cfg, err := Load()
@@ -49,6 +51,7 @@ func TestLoadOverrides(t *testing.T) {
 		HTTPAddr:        "127.0.0.1:9090",
 		LogLevel:        slog.LevelDebug,
 		LogFile:         "logs/test.log",
+		APIKey:          "AbCdEf1234567890",
 		ShutdownTimeout: 3 * time.Second,
 	}
 	if cfg != want {
