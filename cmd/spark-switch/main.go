@@ -34,19 +34,56 @@ func main() {
 }
 
 func run() error {
-	// 1. 加载配置。配置错误属于启动期错误，应当立即失败，
+	// 1. 先加载项目根目录下的 .env（如果存在）。
+	//
+	// 顺序很重要：.env 只是把文件里的键值对补充进进程环境变量，
+	// 后面的 config.Load 仍然统一从环境变量读取。这样业务代码只认识一套
+	// “环境变量配置”，不需要知道值来自 .env、Shell 还是 Docker。
+	//
+	// godotenv.Load 不会覆盖已经存在的环境变量，所以优先级是：
+	//   进程环境变量（Shell/Docker 注入）> .env 文件 > config.Default() 默认值
+	//
+	// .env 路径相对于进程当前工作目录，因此开发时应在项目根目录启动服务。
+	envFileLoaded, err := config.LoadDotEnv(config.DefaultEnvFile)
+	if err != nil {
+		return fmt.Errorf("加载 .env 配置: %w", err)
+	}
+
+	// 2. 加载配置。配置错误属于启动期错误，应当立即失败，
 	//    不要带着不完整/错误的配置把服务启动起来。
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("加载配置: %w", err)
 	}
 
-	// 2. 创建结构化日志器。之后所有日志都通过 logger 输出，
+	// 3. 创建结构化日志器。之后所有日志都通过 logger 输出，
 	//    这样日志字段是结构化的，后续接入日志系统时不需要改业务代码。
-	logger := logging.New(cfg.LogLevel)
-	logger.Info("配置加载完成", "addr", cfg.HTTPAddr, "log_level", cfg.LogLevel.String())
+	//
+	// logging.New 默认写 stdout；如果配置了 SPARK_LOG_FILE，会同时追加写入文件。
+	// 它还会返回一个清理函数，用于在程序退出时关闭日志文件句柄。
+	logger, closeLogger, err := logging.New(logging.Options{
+		Level:    cfg.LogLevel,
+		FilePath: cfg.LogFile,
+	})
+	if err != nil {
+		return fmt.Errorf("初始化日志: %w", err)
+	}
+	defer func() {
+		// defer 在 run 返回前执行，保证无论正常退出还是启动失败都会关闭文件。
+		// 这里不再通过 logger 记录，避免关闭后仍尝试写文件；改用 stderr 输出关闭错误。
+		if err := closeLogger(); err != nil {
+			fmt.Fprintf(os.Stderr, "关闭日志文件失败: %v\n", err)
+		}
+	}()
 
-	// 3. 把系统信号转换成 context 的取消信号。
+	logger.Info("配置加载完成",
+		"addr", cfg.HTTPAddr,
+		"log_level", cfg.LogLevel.String(),
+		"log_file", cfg.LogFile,
+		"env_file_loaded", envFileLoaded,
+	)
+
+	// 4. 把系统信号转换成 context 的取消信号。
 	//
 	// signal.NotifyContext 是 Go 里处理优雅退出的推荐方式：
 	//   - os.Interrupt      对应 Ctrl+C（Windows 与 Unix 都有）
@@ -55,10 +92,13 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop() // 程序退出时释放信号监听资源
 
-	// 4. 组装并启动 HTTP 服务。New 只做组装，Run 才真正监听端口。
+	// 5. 组装并启动 HTTP 服务。New 只做组装，Run 才真正监听端口。
 	srv := server.New(cfg, logger)
 	logger.Info("HTTP 服务启动", "addr", cfg.HTTPAddr)
 	if err := srv.Run(ctx); err != nil {
+		// 先通过配置好的 logger 记录一次，保证错误也会进入日志文件；
+		// 返回 main 后还会用默认 logger 在 stderr 打印一条启动失败信息。
+		logger.Error("HTTP 服务异常退出", "error", err)
 		return fmt.Errorf("运行 HTTP 服务: %w", err)
 	}
 

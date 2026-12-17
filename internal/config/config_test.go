@@ -14,6 +14,7 @@ func clearEnv(t *testing.T) {
 	t.Helper() // 标记为测试辅助函数，出错时报告调用方行号
 	t.Setenv(EnvHTTPAddr, "")
 	t.Setenv(EnvLogLevel, "")
+	t.Setenv(EnvLogFile, "")
 	t.Setenv(EnvShutdownTimeout, "")
 }
 
@@ -36,6 +37,7 @@ func TestLoadOverrides(t *testing.T) {
 
 	t.Setenv(EnvHTTPAddr, "127.0.0.1:9090")
 	t.Setenv(EnvLogLevel, "DEBUG") // 验证大小写不敏感
+	t.Setenv(EnvLogFile, "logs/test.log")
 	t.Setenv(EnvShutdownTimeout, "3s")
 
 	cfg, err := Load()
@@ -46,6 +48,7 @@ func TestLoadOverrides(t *testing.T) {
 	want := Config{
 		HTTPAddr:        "127.0.0.1:9090",
 		LogLevel:        slog.LevelDebug,
+		LogFile:         "logs/test.log",
 		ShutdownTimeout: 3 * time.Second,
 	}
 	if cfg != want {

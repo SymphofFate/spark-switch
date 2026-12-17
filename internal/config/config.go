@@ -22,6 +22,8 @@ const (
 	EnvHTTPAddr = "SPARK_HTTP_ADDR"
 	// EnvLogLevel 是日志级别，支持 debug/info/warn/error，大小写不敏感。
 	EnvLogLevel = "SPARK_LOG_LEVEL"
+	// EnvLogFile 是可选的日志文件路径；为空表示只输出到控制台，非空时控制台和文件同时输出。
+	EnvLogFile = "SPARK_LOG_FILE"
 	// EnvShutdownTimeout 是优雅关闭的最长等待时间，使用 Go 的时长格式，如 "10s"、"500ms"。
 	EnvShutdownTimeout = "SPARK_SHUTDOWN_TIMEOUT"
 )
@@ -33,6 +35,7 @@ const (
 type Config struct {
 	HTTPAddr        string
 	LogLevel        slog.Level
+	LogFile         string
 	ShutdownTimeout time.Duration
 }
 
@@ -41,6 +44,7 @@ func Default() Config {
 	return Config{
 		HTTPAddr:        ":8080",
 		LogLevel:        slog.LevelInfo,
+		LogFile:         "", // 默认只输出到控制台；需要落盘时配置 SPARK_LOG_FILE
 		ShutdownTimeout: 10 * time.Second,
 	}
 }
@@ -65,6 +69,10 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("%s=%q: %w", EnvLogLevel, v, err)
 		}
 		cfg.LogLevel = level
+	}
+
+	if v, ok := os.LookupEnv(EnvLogFile); ok && v != "" {
+		cfg.LogFile = v
 	}
 
 	if v, ok := os.LookupEnv(EnvShutdownTimeout); ok && v != "" {
