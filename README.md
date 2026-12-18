@@ -2,7 +2,7 @@
 
 一个用 Go 从零实现的 AI 中转站（AI API 网关）。目标是把多个上游模型服务的请求统一成一套 API，并逐步支持渠道路由、计费、限流与可观测性。
 
-当前进度：**M0 工程骨架**（配置、日志、健康检查、优雅退出），支持本地 `.env` 配置、可选的日志文件输出，以及开发阶段的 API Key 鉴权。M1 将实现单上游流式代理。
+当前进度：**M1 单上游聊天代理**。已完成 M0 工程骨架（配置、日志、健康检查、优雅退出、API Key 鉴权），并接入 DeepSeek 的 OpenAI 兼容接口，实现 `POST /v1/chat/completions` 的非流式转发与 SSE 流式转发。
 
 ## 目录结构
 
@@ -15,8 +15,8 @@
 │   ├── auth/                # API Key 校验（当前为配置中的固定 Key）
 │   ├── config/              # 环境变量与 .env 配置的读取与校验
 │   ├── logging/             # 结构化日志（log/slog）的创建
-│   ├── server/              # 路由、中间件、HTTP 超时、优雅关闭
-│   ├── provider/            # （M1/M2）上游模型渠道的适配与请求转发
+│   ├── server/              # 路由、鉴权中间件、聊天代理 handler、HTTP 超时、优雅关闭
+│   ├── provider/            # DeepSeek/OpenAI 兼容上游客户端
 │   └── store/               # （M3）数据持久化
 ├── .env.example             # 本地配置模板（可提交）
 ├── go.mod
@@ -38,8 +38,9 @@
 ## 快速开始
 
 ```powershell
-# 基于模板创建本地配置（模板中包含本地联调用的固定 API Key）
+# 基于模板创建本地配置（模板中包含本地联调用的固定 API Key；上游 DeepSeek Key 需自行填写）
 Copy-Item .env.example .env
+# 编辑 .env，填入 SPARK_UPSTREAM_API_KEY=你的 DeepSeek API Key
 
 # 在项目根目录启动服务
 go run ./cmd/spark-switch
@@ -69,6 +70,8 @@ curl.exe -H "Authorization: Bearer h0B1AXN34yUmK4xr" http://localhost:8080/v1/pi
 | `SPARK_LOG_LEVEL` | `info` | 日志级别：debug / info / warn / error |
 | `SPARK_LOG_FILE` | 空（只输出控制台） | 可选，日志文件路径；非空时控制台和文件同时输出 |
 | `SPARK_API_KEY` | 空（`/v1` 请求全部 401） | 调用业务 API 的访问 Key；当前开发阶段固定值见下方“API 鉴权” |
+| `SPARK_UPSTREAM_BASE_URL` | `https://api.deepseek.com` | 上游 OpenAI 兼容接口 BaseURL |
+| `SPARK_UPSTREAM_API_KEY` | 空（聊天代理返回 503） | 上游 DeepSeek API Key，不要提交到仓库 |
 | `SPARK_SHUTDOWN_TIMEOUT` | `10s` | 优雅关闭最长等待时间 |
 
 ### 本地开发：使用 `.env`
@@ -137,7 +140,7 @@ h0B1AXN34yUmK4xr
 
 - 长度 16 位，由大小写字母和数字组成，使用 `crypto/rand` 生成；
 - 请求时放在请求头：`Authorization: Bearer h0B1AXN34yUmK4xr`；
-- 生效范围是 `/v1/` 及其下所有路由（当前只有调试接口 `GET /v1/ping`），以后新增的 `/v1/...` 接口也会自动经过鉴权；
+- 生效范围是 `/v1/` 及其下所有路由（当前为 `GET /v1/ping` 调试接口和 `POST /v1/chat/completions` 聊天代理），以后新增的 `/v1/...` 接口也会自动经过鉴权；
 - `/healthz` 是运维探针，不需要 API Key；
 - 如果没有配置 `SPARK_API_KEY`，启动日志会打印告警，所有 `/v1/` 请求一律返回 401（fail closed）。
 
@@ -173,6 +176,68 @@ curl.exe -i -H "Authorization: Bearer h0B1AXN34yUmK4xr" http://localhost:8080/v1
 - Key 不会写入日志，也不建议放在 URL 查询参数里（会被日志和代理记录），请始终使用请求头；
 - 当前只校验单把固定 Key，后续将在 `internal/auth` 中替换为数据库查询，HTTP 鉴权流程保持不变。
 
+## 聊天代理（DeepSeek）
+
+当前只接入一个上游：DeepSeek。DeepSeek 提供与 OpenAI Chat Completions 兼容的接口，见 [DeepSeek API 文档](https://api-docs.deepseek.com/zh-cn/)。本项目把调用方的请求转发到：
+
+```text
+{SPARK_UPSTREAM_BASE_URL}/chat/completions
+```
+
+### 本地配置
+
+编辑本地 `.env`（已被 Git 忽略）：
+
+```dotenv
+SPARK_UPSTREAM_BASE_URL=https://api.deepseek.com
+SPARK_UPSTREAM_API_KEY=sk-你的DeepSeekAPIKey
+```
+
+- DeepSeek API Key 在 [DeepSeek 开放平台](https://platform.deepseek.com/api_keys) 申请；
+- `.env.example` 中的 `SPARK_UPSTREAM_API_KEY` 故意留空，避免把真实 Key 提交到仓库；
+- 不配置该 Key 时服务仍可启动，但 `POST /v1/chat/completions` 会返回 503；
+- 模型名由调用方在请求体里传入，例如当前官方文档中的 `deepseek-flash`、`deepseek-v4-pro`（以官方文档为准）；当前阶段不做模型白名单或模型映射。
+
+### 非流式调用示例
+
+```powershell
+$body = '{"model":"deepseek-flash","messages":[{"role":"user","content":"你好"}],"stream":false}'
+$body | curl.exe -sS -X POST http://localhost:8080/v1/chat/completions `
+  -H "Authorization: Bearer h0B1AXN34yUmK4xr" `
+  -H "Content-Type: application/json" `
+  --data-binary "@-"
+```
+
+### 流式（SSE）调用示例
+
+```powershell
+$body = '{"model":"deepseek-flash","messages":[{"role":"user","content":"你好"}],"stream":true}'
+$body | curl.exe -N -sS -X POST http://localhost:8080/v1/chat/completions `
+  -H "Authorization: Bearer h0B1AXN34yUmK4xr" `
+  -H "Content-Type: application/json" `
+  --data-binary "@-"
+```
+
+> Windows PowerShell 5.1 直接用 `-d '{"..."}'` 传递 JSON 时容易丢失双引号，上面示例改用管道把请求体通过 stdin 交给 curl，`-N` 用于关闭 curl 的输出缓冲。
+
+流式请求会把上游的 `text/event-stream` 响应逐块写回调用方，并在每次写入后立即 Flush，不会等模型全部生成完才返回。
+
+### 当前实现的行为与边界
+
+- **请求**：读取完整 JSON 请求体（上限 10 MiB），空请求或非法 JSON 返回 400；模型、messages、stream、thinking 等字段原样透传给 DeepSeek，由上游校验。
+- **鉴权**：调用方必须携带自己的 `Authorization: Bearer <SPARK_API_KEY>`；转发到上游时会替换为 `Authorization: Bearer <SPARK_UPSTREAM_API_KEY>`，客户端的 Authorization 不会被转发。
+- **响应头**：过滤 `Connection`、`Transfer-Encoding` 等逐跳头和 `Content-Length`，其余上游响应头（如 `Content-Type`、`Retry-After`）透传。
+- **错误映射**：
+  - 未配置上游 Key：503 `upstream is not configured`；
+  - 上游返回 401/403（通常说明网关的上游 Key 无效）：统一转换为 502 `upstream authentication failed`，不把 401 原样返回，也不透传上游响应体；
+  - 上游网络错误：502；上游超时：504；
+  - 上游其他状态（如 400、429、5xx）：状态码和响应体原样透传。
+- **超时与取消**：上游 HTTP Client 不设置会掐断 SSE 的总超时，只设置拨号、TLS、响应头超时；调用方的 `context` 会传递到上游请求，客户端断开时上游请求随之取消。
+- **日志**：不记录请求体（可能包含用户提示词），也不记录上游 API Key；只记录请求方法、路径、状态码等元信息。
+- **尚未实现**：多上游渠道、重试/故障转移、模型映射、用户与计费、请求日志持久化；这些在后续 M2/M3 中实现。
+
+实现位置：上游 HTTP 客户端在 `internal/provider/client.go`，聊天代理 handler 在 `internal/server/chat.go`，鉴权在 `internal/server/auth.go`，路由注册在 `internal/server/server.go`。
+
 ## 构建与测试
 
 ```powershell
@@ -189,14 +254,16 @@ go test -race ./...   # 需要 C 编译器（mingw-w64），没有时可先跳�
 - **配置分层**：`.env` 只负责补充环境变量，类型解析和校验集中在 `config.Load()`。
 - **context 控制生命周期**：`signal.NotifyContext` 把退出信号变成 `ctx.Done()`；优雅关闭使用新的 `context.WithTimeout`。
 - **goroutine + channel**：`server.Run` 把阻塞的 `ListenAndServe` 放进 goroutine，用 channel 传回错误。
-- **依赖从外部传入**：`New(cfg, logger, authenticator)` 手工装配依赖，明确、可测试，暂时不需要 DI 框架。
+- **依赖从外部传入**：`New(cfg, logger, authenticator, upstream)` 手工装配依赖，明确、可测试，暂时不需要 DI 框架。
 - **多目标日志**：用 `io.MultiWriter` 同时写控制台和文件；用 `slog.Handler` 切换输出格式，日志调用处不用改。
 - **中间件是函数**：`accessLog(logger)(mux)`、`requireAPIKey(authenticator)(apiMux)` 都返回一个新的 `http.Handler`，不依赖第三方框架。
-- **测试不占端口**：用 `httptest` 直接调用 handler。
+- **流式转发**：用 `http.NewResponseController` 找到底层 Flush 能力，SSE 每读一块就写出并 Flush；包装 `ResponseWriter` 的中间件通过 `Unwrap` 保留该能力。
+- **测试不占端口**：用 `httptest` 直接调用 handler；流式与取消场景用真实 `httptest.Server` 验证“边收边发”和取消传播。
 
-## 下一步（M1）
+## 下一步（M2）
 
-1. 定义上游渠道模型与 OpenAI 兼容请求；
-2. 实现 `POST /v1/chat/completions` 的非流式转发（注册到受鉴权保护的 `apiMux`）；
-3. 实现 SSE 流式转发，并处理客户端断开时的取消传播；
-4. 引入 mock 上游，补全 handler 测试。
+1. 支持多个上游渠道（如 DeepSeek 多 Key / 多个 OpenAI 兼容服务）；
+2. 模型映射与路由（对外模型名 → 上游模型）；
+3. 在尚未向客户端写出任何字节之前做有限重试与失败转移；
+4. 记录请求日志、token 用量与费用，不记录提示词正文；
+5. 增加 request ID 与更完整的可观测性指标。

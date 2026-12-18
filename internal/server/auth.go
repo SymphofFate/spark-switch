@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -43,10 +42,6 @@ func bearerToken(header string) (string, bool) {
 // writeUnauthorized 写出 401 响应。
 // 响应头遵循 RFC 6750：401 时应带上 WWW-Authenticate。
 func writeUnauthorized(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("WWW-Authenticate", "Bearer")
-	w.WriteHeader(http.StatusUnauthorized)
-	_ = json.NewEncoder(w).Encode(map[string]string{
-		"error": "invalid or missing API key",
-	})
+	writeJSONError(w, http.StatusUnauthorized, "invalid or missing API key")
 }

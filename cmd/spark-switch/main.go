@@ -16,6 +16,7 @@ import (
 	"github.com/SymphofFate/spark-switch/internal/auth"
 	"github.com/SymphofFate/spark-switch/internal/config"
 	"github.com/SymphofFate/spark-switch/internal/logging"
+	"github.com/SymphofFate/spark-switch/internal/provider"
 	"github.com/SymphofFate/spark-switch/internal/server"
 )
 
@@ -85,12 +86,28 @@ func run() error {
 		logger.Warn("未配置 SPARK_API_KEY，所有 /v1 业务接口都会返回 401")
 	}
 
+	// 3.2 创建上游客户端。当前使用 DeepSeek 的 OpenAI 兼容接口：
+	// 真正发往 {SPARK_UPSTREAM_BASE_URL}/chat/completions，并使用 SPARK_UPSTREAM_API_KEY。
+	// BaseURL 非法时启动直接失败；Key 为空时允许启动，但聊天接口会返回 503。
+	upstreamClient, err := provider.NewClient(provider.Config{
+		BaseURL: cfg.UpstreamBaseURL,
+		APIKey:  cfg.UpstreamAPIKey,
+	})
+	if err != nil {
+		return fmt.Errorf("初始化上游客户端: %w", err)
+	}
+	if cfg.UpstreamAPIKey == "" {
+		logger.Warn("未配置 SPARK_UPSTREAM_API_KEY，/v1/chat/completions 将返回 503")
+	}
+
 	logger.Info("配置加载完成",
 		"addr", cfg.HTTPAddr,
 		"log_level", cfg.LogLevel.String(),
 		"log_file", cfg.LogFile,
 		"env_file_loaded", envFileLoaded,
 		"api_auth_enabled", authenticator.HasKeys(), // 只记录是否启用，绝不记录 Key 本身
+		"upstream_base_url", cfg.UpstreamBaseURL,
+		"upstream_configured", cfg.UpstreamAPIKey != "",
 	)
 
 	// 4. 把系统信号转换成 context 的取消信号。
@@ -103,7 +120,7 @@ func run() error {
 	defer stop() // 程序退出时释放信号监听资源
 
 	// 5. 组装并启动 HTTP 服务。New 只做组装，Run 才真正监听端口。
-	srv := server.New(cfg, logger, authenticator)
+	srv := server.New(cfg, logger, authenticator, upstreamClient)
 	logger.Info("HTTP 服务启动", "addr", cfg.HTTPAddr)
 	if err := srv.Run(ctx); err != nil {
 		// 先通过配置好的 logger 记录一次，保证错误也会进入日志文件；
