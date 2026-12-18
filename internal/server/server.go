@@ -13,8 +13,8 @@ import (
 	"net/http"
 	"time"
 
-	"spark-switch/internal/auth"
-	"spark-switch/internal/config"
+	"github.com/SymphofFate/spark-switch/internal/auth"
+	"github.com/SymphofFate/spark-switch/internal/config"
 )
 
 // Server 封装 http.Server，以及优雅关闭需要用到的配置。

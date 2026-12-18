@@ -13,10 +13,10 @@ import (
 	"os/signal"
 	"syscall"
 
-	"spark-switch/internal/auth"
-	"spark-switch/internal/config"
-	"spark-switch/internal/logging"
-	"spark-switch/internal/server"
+	"github.com/SymphofFate/spark-switch/internal/auth"
+	"github.com/SymphofFate/spark-switch/internal/config"
+	"github.com/SymphofFate/spark-switch/internal/logging"
+	"github.com/SymphofFate/spark-switch/internal/server"
 )
 
 // main 只保留“最后一道错误出口”。

@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"strings"
 
-	"spark-switch/internal/auth"
+	"github.com/SymphofFate/spark-switch/internal/auth"
 )
 
 // requireAPIKey 返回一个鉴权中间件：要求请求携带合法的 Bearer API Key。

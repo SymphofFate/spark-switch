@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"spark-switch/internal/auth"
-	"spark-switch/internal/config"
+	"github.com/SymphofFate/spark-switch/internal/auth"
+	"github.com/SymphofFate/spark-switch/internal/config"
 )
 
 // discardLogger 创建一个把日志丢掉的 logger，避免测试输出被日志刷屏。

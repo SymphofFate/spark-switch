@@ -6,7 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"spark-switch/internal/auth"
+	"github.com/SymphofFate/spark-switch/internal/auth"
 )
 
 func TestPingRequiresAPIKey(t *testing.T) {
