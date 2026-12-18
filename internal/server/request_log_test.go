@@ -132,7 +132,7 @@ func TestRequestLogContainsModelAndUsage(t *testing.T) {
 			logs := logBuf.String()
 			for _, want := range []string{
 				"request_id=" + requestID,
-				"model=deepseek-flash",
+				"model_code=deepseek-flash",
 				"status=200",
 			} {
 				if !strings.Contains(logs, want) {
@@ -253,8 +253,11 @@ func TestRequestLogPersistence(t *testing.T) {
 			if entry.RequestID != rec.Header().Get("X-Request-ID") {
 				t.Fatalf("请求日志 request_id = %q，期望与响应头一致 %q", entry.RequestID, rec.Header().Get("X-Request-ID"))
 			}
-			if entry.Model != "deepseek-flash" {
-				t.Fatalf("请求日志 model = %q，期望 deepseek-flash", entry.Model)
+			if entry.ModelCode != "deepseek-flash" {
+				t.Fatalf("请求日志 model_code = %q，期望 deepseek-flash", entry.ModelCode)
+			}
+			if entry.UserID != nil {
+				t.Fatalf("当前没有用户体系，user_id 应为 nil，实际为 %v", *entry.UserID)
 			}
 			if entry.StatusCode != http.StatusOK {
 				t.Fatalf("请求日志 status_code = %d，期望 200", entry.StatusCode)

@@ -86,7 +86,7 @@ func handleChatCompletions(modelRouter *router.Router, baseLogger *slog.Logger) 
 			return
 		}
 		if state != nil {
-			state.Model = requestMeta.Model
+			state.ModelCode = requestMeta.Model
 		}
 
 		upstream, err := modelRouter.Resolve(requestMeta.Model)

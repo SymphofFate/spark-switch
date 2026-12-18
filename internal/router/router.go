@@ -1,7 +1,7 @@
 // Package router 负责把客户端请求中的模型名称路由到对应的上游实现。
 //
-// 当前阶段没有数据库，路由表来自环境变量 SPARK_MODEL_ROUTES；
-// 以后引入渠道表后，可以把数据库加载结果交给同一个 Router，HTTP handler 不用改。
+// 路由表在启动时由数据库的 ai_models 表加载（model_code -> upstream），
+// 再构建成 Router；Router 本身不关心配置来源，HTTP handler 也不需要改。
 package router
 
 import (
@@ -80,45 +80,4 @@ func (r *Router) Models() []string {
 	}
 	sort.Strings(models)
 	return models
-}
-
-// ParseModelRoutes 解析环境变量里的模型路由配置。
-//
-// 格式为逗号分隔的 model=provider，例如：
-//
-//	deepseek-flash=deepseek,deepseek-v4-pro=deepseek
-//
-// 规则：
-//   - 模型名和上游名都不能为空，首尾空白会被去掉；
-//   - 同一个模型不能重复配置；
-//   - 至少需要一条有效路由。
-func ParseModelRoutes(spec string) (map[string]string, error) {
-	routes := make(map[string]string)
-
-	for _, item := range strings.Split(spec, ",") {
-		item = strings.TrimSpace(item)
-		if item == "" {
-			continue
-		}
-
-		parts := strings.SplitN(item, "=", 2)
-		if len(parts) != 2 {
-			return nil, fmt.Errorf("无效的模型路由 %q，格式应为 model=provider", item)
-		}
-
-		model := strings.TrimSpace(parts[0])
-		providerName := strings.TrimSpace(parts[1])
-		if model == "" || providerName == "" {
-			return nil, fmt.Errorf("无效的模型路由 %q，模型名和上游名都不能为空", item)
-		}
-		if _, exists := routes[model]; exists {
-			return nil, fmt.Errorf("模型 %q 被重复配置", model)
-		}
-		routes[model] = providerName
-	}
-
-	if len(routes) == 0 {
-		return nil, errors.New("模型路由不能为空")
-	}
-	return routes, nil
 }

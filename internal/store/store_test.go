@@ -58,6 +58,41 @@ func TestEmbeddedMigrationCreatesRequestLogs(t *testing.T) {
 	}
 }
 
+func TestEmbeddedAIConfigMigrations(t *testing.T) {
+	checks := map[string][]string{
+		"migrations/0002_create_upstreams.sql": {
+			"CREATE TABLE IF NOT EXISTS upstreams",
+			"protocol",
+			"base_url",
+			"api_key",
+		},
+		"migrations/0003_create_ai_models.sql": {
+			"CREATE TABLE IF NOT EXISTS ai_models",
+			"model_code",
+			"upstream_id",
+			"FOREIGN KEY",
+		},
+		"migrations/0004_alter_request_logs_user_and_model_code.sql": {
+			"ALTER TABLE request_logs",
+			"CHANGE COLUMN model model_code",
+			"ADD COLUMN user_id",
+		},
+	}
+
+	for path, wants := range checks {
+		content, err := migrationFS.ReadFile(path)
+		if err != nil {
+			t.Fatalf("读取内嵌迁移 %s 失败: %v", path, err)
+		}
+		sql := string(content)
+		for _, want := range wants {
+			if !strings.Contains(sql, want) {
+				t.Fatalf("%s 缺少 %q", path, want)
+			}
+		}
+	}
+}
+
 func TestOpenMySQLRejectsEmptyDSN(t *testing.T) {
 	if _, err := OpenMySQL(context.Background(), ""); err == nil {
 		t.Fatal("空 DSN 期望返回错误")

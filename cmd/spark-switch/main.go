@@ -11,7 +11,9 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/SymphofFate/spark-switch/internal/auth"
 	"github.com/SymphofFate/spark-switch/internal/config"
@@ -88,55 +90,77 @@ func run() error {
 		logger.Warn("未配置 SPARK_API_KEY，所有 /v1 业务接口都会返回 401")
 	}
 
-	// 3.2 创建上游客户端。当前使用 DeepSeek 的 OpenAI 兼容接口：
-	// 真正发往 {SPARK_UPSTREAM_BASE_URL}/chat/completions，并使用 SPARK_UPSTREAM_API_KEY。
-	// BaseURL 非法时启动直接失败；Key 为空时允许启动，但聊天接口会返回 503。
-	upstreamClient, err := provider.NewClient(provider.Config{
-		BaseURL: cfg.UpstreamBaseURL,
-		APIKey:  cfg.UpstreamAPIKey,
-	})
+	// 3.2 MySQL 是 AI 配置和请求日志的存储。启动时连接数据库并执行内嵌迁移；
+	// 未配置 SPARK_MYSQL_DSN、连接失败或迁移失败都会导致启动失败。
+	mysqlStore, err := store.OpenMySQL(context.Background(), cfg.MySQLDSN)
 	if err != nil {
-		return fmt.Errorf("初始化上游客户端: %w", err)
+		return fmt.Errorf("初始化 MySQL 存储: %w", err)
 	}
-	if cfg.UpstreamAPIKey == "" {
-		logger.Warn("未配置 SPARK_UPSTREAM_API_KEY，/v1/chat/completions 将返回 503")
+	defer func() {
+		// defer 在 run 返回前执行；它比日志文件清理 defer 更晚注册，因此会先关闭。
+		if err := mysqlStore.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "关闭 MySQL 连接失败: %v\n", err)
+		}
+	}()
+	requestLogs := store.RequestLogWriter(mysqlStore)
+
+	// 3.3 从数据库加载启用的上游 AI 服务（base_url、api_key、protocol）和模型路由。
+	aiCtx, cancelAI := context.WithTimeout(context.Background(), 5*time.Second)
+	aiConfig, err := mysqlStore.LoadAIConfig(aiCtx)
+	cancelAI()
+	if err != nil {
+		return fmt.Errorf("加载数据库 AI 配置: %w", err)
 	}
 
-	// 3.3 解析“请求模型名 -> 上游名称”的路由表，并把已注册的上游实现交给 Router。
-	//
-	// 当前只有一个上游实现 deepseek；以后接入其他模型服务时，在这里注册新的
-	// provider.ChatProvider 实现即可，路由表中的模型名可以通过环境变量配置。
-	routeTable, err := router.ParseModelRoutes(cfg.ModelRoutes)
-	if err != nil {
-		return fmt.Errorf("解析 %s: %w", config.EnvModelRoutes, err)
+	// 根据上游配置构建 provider 实现。
+	// 当前支持 protocol=openai（OpenAI Chat Completions 兼容协议），
+	// 以后接入其他协议时在这里增加对应的 provider.ChatProvider 实现。
+	providers := make(map[string]provider.ChatProvider, len(aiConfig.Upstreams))
+	upstreamsByID := make(map[uint64]store.AIUpstream, len(aiConfig.Upstreams))
+	for _, upstream := range aiConfig.Upstreams {
+		if strings.TrimSpace(upstream.Name) == "" {
+			return fmt.Errorf("上游配置缺少 name（id=%d）", upstream.ID)
+		}
+		if strings.TrimSpace(upstream.APIKey) == "" {
+			return fmt.Errorf("上游 %q 未配置 api_key", upstream.Name)
+		}
+
+		var chatProvider provider.ChatProvider
+		switch upstream.Protocol {
+		case "openai":
+			client, err := provider.NewClient(provider.Config{
+				BaseURL: upstream.BaseURL,
+				APIKey:  upstream.APIKey,
+			})
+			if err != nil {
+				return fmt.Errorf("初始化上游 %q: %w", upstream.Name, err)
+			}
+			chatProvider = client
+		default:
+			return fmt.Errorf("上游 %q 使用了不支持的协议 %q", upstream.Name, upstream.Protocol)
+		}
+
+		providers[upstream.Name] = chatProvider
+		upstreamsByID[upstream.ID] = upstream
 	}
-	providers := map[string]provider.ChatProvider{
-		"deepseek": upstreamClient,
+
+	// 把数据库中的 ai_models 路由转换成 router 需要的 map：
+	// model_code -> 上游名称。
+	routes := make(map[string]string, len(aiConfig.Models))
+	for _, model := range aiConfig.Models {
+		upstream, ok := upstreamsByID[model.UpstreamID]
+		if !ok {
+			return fmt.Errorf("模型 %q 引用了未启用的上游 id=%d", model.ModelCode, model.UpstreamID)
+		}
+		routes[model.ModelCode] = upstream.Name
 	}
-	modelRouter, err := router.New(routeTable, providers)
+	if len(routes) == 0 {
+		return fmt.Errorf("数据库中未配置启用的模型（ai_models）")
+	}
+
+	modelRouter, err := router.New(routes, providers)
 	if err != nil {
 		return fmt.Errorf("初始化模型路由: %w", err)
-	}
-
-	// 3.4 初始化 MySQL 存储（可选）。
-	// 配置了 SPARK_MYSQL_DSN 时，启动阶段会校验连接并执行内嵌迁移；
-	// 未配置时服务仍可运行，只是请求日志和 token 用量只写结构化日志，不落库。
-	var mysqlStore *store.MySQLStore
-	var requestLogs store.RequestLogWriter
-	if cfg.MySQLDSN == "" {
-		logger.Warn("未配置 SPARK_MYSQL_DSN，请求日志与 token 用量不会写入数据库")
-	} else {
-		mysqlStore, err = store.OpenMySQL(context.Background(), cfg.MySQLDSN)
-		if err != nil {
-			return fmt.Errorf("初始化 MySQL 存储: %w", err)
-		}
-		requestLogs = mysqlStore
-		// defer 在 run 返回前执行；它比日志文件清理 defer 更晚注册，因此会先关闭。
-		defer func() {
-			if err := mysqlStore.Close(); err != nil {
-				fmt.Fprintf(os.Stderr, "关闭 MySQL 连接失败: %v\n", err)
-			}
-		}()
 	}
 
 	logger.Info("配置加载完成",
@@ -145,10 +169,9 @@ func run() error {
 		"log_file", cfg.LogFile,
 		"env_file_loaded", envFileLoaded,
 		"api_auth_enabled", authenticator.HasKeys(), // 只记录是否启用，绝不记录 Key 本身
-		"upstream_base_url", cfg.UpstreamBaseURL,
-		"upstream_configured", cfg.UpstreamAPIKey != "",
+		"mysql_enabled", true,
+		"upstreams", len(aiConfig.Upstreams),
 		"models", modelRouter.Models(),
-		"mysql_enabled", cfg.MySQLDSN != "", // 同样不记录 DSN，避免泄露数据库密码
 	)
 
 	// 4. 把系统信号转换成 context 的取消信号。

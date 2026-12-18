@@ -21,7 +21,7 @@ type requestState struct {
 	RequestID string
 	Logger    *slog.Logger // 已经带有 request_id 字段的请求级 logger
 
-	Model      string
+	ModelCode  string
 	Usage      usage.Usage
 	UsageFound bool
 }

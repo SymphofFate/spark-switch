@@ -14,8 +14,10 @@ import (
 //
 // 只保存请求元信息和 token 用量，不保存请求体、响应体、提示词或任何密钥。
 type RequestLog struct {
-	RequestID        string
-	Model            string
+	RequestID string
+	// UserID 预留给后续用户体系，当前没有用户表时写入 NULL。
+	UserID           *uint64
+	ModelCode        string
 	StatusCode       int
 	DurationMS       int64
 	UsageFound       bool
@@ -100,8 +102,8 @@ func (s *MySQLStore) InsertRequestLog(ctx context.Context, entry RequestLog) err
 	if s == nil || s.db == nil {
 		return errors.New("MySQL store 未初始化")
 	}
-	if entry.RequestID == "" || entry.Model == "" {
-		return errors.New("请求日志缺少 request_id 或 model")
+	if entry.RequestID == "" || entry.ModelCode == "" {
+		return errors.New("请求日志缺少 request_id 或 model_code")
 	}
 
 	createdAt := entry.CreatedAt
@@ -119,12 +121,13 @@ func (s *MySQLStore) InsertRequestLog(ctx context.Context, entry RequestLog) err
 
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO request_logs
-			(request_id, model, status_code, duration_ms, usage_found,
+			(request_id, user_id, model_code, status_code, duration_ms, usage_found,
 			 prompt_tokens, completion_tokens, total_tokens, cached_tokens, reasoning_tokens, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		entry.RequestID,
-		entry.Model,
+		entry.UserID,
+		entry.ModelCode,
 		entry.StatusCode,
 		entry.DurationMS,
 		usageFound,

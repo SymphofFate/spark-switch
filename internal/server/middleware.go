@@ -109,9 +109,9 @@ func accessLog(logger *slog.Logger, requestLogs store.RequestLogWriter) func(htt
 				"remote_addr", r.RemoteAddr,
 			}
 
-			// 只有聊天 handler 会写入 Model；非聊天接口（如 /healthz）不输出模型和用量字段。
-			if state.Model != "" {
-				attrs = append(attrs, "model", state.Model, "usage_found", state.UsageFound)
+			// 只有聊天 handler 会写入 ModelCode；非聊天接口（如 /healthz）不输出模型和用量字段。
+			if state.ModelCode != "" {
+				attrs = append(attrs, "model_code", state.ModelCode, "usage_found", state.UsageFound)
 				if state.UsageFound {
 					attrs = append(attrs,
 						"prompt_tokens", state.Usage.PromptTokens,
@@ -128,10 +128,10 @@ func accessLog(logger *slog.Logger, requestLogs store.RequestLogWriter) func(htt
 
 			// 持久化只针对聊天请求，并且在响应写出之后执行：
 			// 数据库写入失败或变慢不会修改已经返回给客户端的模型响应，只会额外记录一条错误日志。
-			if requestLogs != nil && state.Model != "" {
+			if requestLogs != nil && state.ModelCode != "" {
 				entry := store.RequestLog{
 					RequestID:        state.RequestID,
-					Model:            state.Model,
+					ModelCode:        state.ModelCode,
 					StatusCode:       status,
 					DurationMS:       durationMS,
 					UsageFound:       state.UsageFound,

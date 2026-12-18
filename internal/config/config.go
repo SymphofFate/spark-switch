@@ -27,18 +27,8 @@ const (
 	// EnvAPIKey 是调用业务 API（/v1/...）时使用的访问 Key。
 	// 当前阶段使用配置中的固定值；后续接入用户体系后由数据库中的用户 Key 取代。
 	EnvAPIKey = "SPARK_API_KEY"
-	// EnvUpstreamBaseURL 是上游模型服务的 Base URL。
-	// 默认使用 DeepSeek 的 OpenAI 兼容接口：https://api.deepseek.com
-	EnvUpstreamBaseURL = "SPARK_UPSTREAM_BASE_URL"
-	// EnvUpstreamAPIKey 是访问上游模型服务的 API Key（当前即 DeepSeek API Key）。
-	// 它和 SPARK_API_KEY 是两把不同的 Key：前者用于访问上游，后者用于校验调用方。
-	EnvUpstreamAPIKey = "SPARK_UPSTREAM_API_KEY"
-	// EnvModelRoutes 是“请求模型名 -> 上游名称”的路由表，格式：
-	// model=provider,model2=provider。
-	// 当前只有 deepseek 这一个上游实现，默认暴露 DeepSeek 的模型。
-	EnvModelRoutes = "SPARK_MODEL_ROUTES"
 	// EnvMySQLDSN 是 MySQL 连接 DSN（例如 root:password@tcp(127.0.0.1:3306)/switch?...）。
-	// 为空时不启用请求日志落库，只保留结构化日志。
+	// 上游 AI 配置（upstreams、ai_models）从该数据库加载，请求日志也写入该数据库。
 	EnvMySQLDSN = "SPARK_MYSQL_DSN"
 	// EnvShutdownTimeout 是优雅关闭的最长等待时间，使用 Go 的时长格式，如 "10s"、"500ms"。
 	EnvShutdownTimeout = "SPARK_SHUTDOWN_TIMEOUT"
@@ -53,9 +43,6 @@ type Config struct {
 	LogLevel        slog.Level
 	LogFile         string
 	APIKey          string
-	UpstreamBaseURL string
-	UpstreamAPIKey  string
-	ModelRoutes     string
 	MySQLDSN        string
 	ShutdownTimeout time.Duration
 }
@@ -67,13 +54,7 @@ func Default() Config {
 		LogLevel:        slog.LevelInfo,
 		LogFile:         "", // 默认只输出到控制台；需要落盘时配置 SPARK_LOG_FILE
 		APIKey:          "", // 默认不内置 Key；不配置时业务 API 会拒绝所有请求（fail closed）
-		UpstreamBaseURL: "https://api.deepseek.com",
-		UpstreamAPIKey:  "", // 上游 Key 不内置默认值；未配置时聊天代理返回 503
-		// 默认把 DeepSeek 当前文档中的模型路由到名为 deepseek 的上游实现；
-		// 可通过环境变量覆盖，格式：model=provider,model2=provider。
-		ModelRoutes: "deepseek-flash=deepseek,deepseek-v4-pro=deepseek",
-		// MySQL DSN 不内置默认值；为空时请求日志只写结构化日志，不落库。
-		MySQLDSN:        "",
+		MySQLDSN:        "", // 不内置 DSN；启动时必须通过环境变量提供
 		ShutdownTimeout: 10 * time.Second,
 	}
 }
@@ -94,18 +75,6 @@ func Load() (Config, error) {
 
 	if v, ok := os.LookupEnv(EnvAPIKey); ok && v != "" {
 		cfg.APIKey = strings.TrimSpace(v)
-	}
-
-	if v, ok := os.LookupEnv(EnvUpstreamBaseURL); ok && v != "" {
-		cfg.UpstreamBaseURL = strings.TrimSpace(v)
-	}
-
-	if v, ok := os.LookupEnv(EnvUpstreamAPIKey); ok && v != "" {
-		cfg.UpstreamAPIKey = strings.TrimSpace(v)
-	}
-
-	if v, ok := os.LookupEnv(EnvModelRoutes); ok && v != "" {
-		cfg.ModelRoutes = strings.TrimSpace(v)
 	}
 
 	if v, ok := os.LookupEnv(EnvMySQLDSN); ok && v != "" {

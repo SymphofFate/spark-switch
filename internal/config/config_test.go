@@ -16,9 +16,6 @@ func clearEnv(t *testing.T) {
 	t.Setenv(EnvLogLevel, "")
 	t.Setenv(EnvLogFile, "")
 	t.Setenv(EnvAPIKey, "")
-	t.Setenv(EnvUpstreamBaseURL, "")
-	t.Setenv(EnvUpstreamAPIKey, "")
-	t.Setenv(EnvModelRoutes, "")
 	t.Setenv(EnvMySQLDSN, "")
 	t.Setenv(EnvShutdownTimeout, "")
 }
@@ -44,9 +41,6 @@ func TestLoadOverrides(t *testing.T) {
 	t.Setenv(EnvLogLevel, "DEBUG") // 验证大小写不敏感
 	t.Setenv(EnvLogFile, "logs/test.log")
 	t.Setenv(EnvAPIKey, "AbCdEf1234567890")
-	t.Setenv(EnvUpstreamBaseURL, "http://127.0.0.1:9000/v1")
-	t.Setenv(EnvUpstreamAPIKey, "upstream-test-key")
-	t.Setenv(EnvModelRoutes, "model-a=deepseek,model-b=other")
 	t.Setenv(EnvMySQLDSN, "user:pass@tcp(127.0.0.1:3306)/switch")
 	t.Setenv(EnvShutdownTimeout, "3s")
 
@@ -60,9 +54,6 @@ func TestLoadOverrides(t *testing.T) {
 		LogLevel:        slog.LevelDebug,
 		LogFile:         "logs/test.log",
 		APIKey:          "AbCdEf1234567890",
-		UpstreamBaseURL: "http://127.0.0.1:9000/v1",
-		UpstreamAPIKey:  "upstream-test-key",
-		ModelRoutes:     "model-a=deepseek,model-b=other",
 		MySQLDSN:        "user:pass@tcp(127.0.0.1:3306)/switch",
 		ShutdownTimeout: 3 * time.Second,
 	}

@@ -19,41 +19,6 @@ func (s *stubProvider) ChatCompletions(_ context.Context, _ []byte) (*http.Respo
 	return nil, nil
 }
 
-func TestParseModelRoutes(t *testing.T) {
-	t.Run("合法配置（带空白）", func(t *testing.T) {
-		routes, err := ParseModelRoutes(" deepseek-flash = deepseek , deepseek-v4-pro=deepseek ")
-		if err != nil {
-			t.Fatalf("ParseModelRoutes() 返回错误: %v", err)
-		}
-		want := map[string]string{
-			"deepseek-flash":  "deepseek",
-			"deepseek-v4-pro": "deepseek",
-		}
-		if !reflect.DeepEqual(routes, want) {
-			t.Fatalf("routes = %#v，期望 %#v", routes, want)
-		}
-	})
-
-	invalidCases := []struct {
-		name string
-		spec string
-	}{
-		{name: "空字符串", spec: ""},
-		{name: "只有逗号", spec: " , "},
-		{name: "缺少等号", spec: "deepseek-flash"},
-		{name: "模型名称为空", spec: "=deepseek"},
-		{name: "上游名称为空", spec: "deepseek-flash="},
-		{name: "重复配置模型", spec: "deepseek-flash=deepseek,deepseek-flash=other"},
-	}
-	for _, tc := range invalidCases {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := ParseModelRoutes(tc.spec); err == nil {
-				t.Fatalf("ParseModelRoutes(%q) 期望返回错误，实际成功", tc.spec)
-			}
-		})
-	}
-}
-
 func TestRouterResolve(t *testing.T) {
 	deepseek := &stubProvider{name: "deepseek"}
 	other := &stubProvider{name: "other"}
