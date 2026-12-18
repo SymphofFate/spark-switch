@@ -2,7 +2,7 @@
 
 一个用 Go 从零实现的 AI 中转站（AI API 网关）。目标是把多个上游模型服务的请求统一成一套 API，并逐步支持渠道路由、计费、限流与可观测性。
 
-当前进度：**M1 单上游聊天代理 + 模型路由抽象**。已完成 M0 工程骨架（配置、日志、健康检查、优雅退出、API Key 鉴权），接入 DeepSeek 的 OpenAI 兼容接口，实现 `POST /v1/chat/completions` 的非流式转发与 SSE 流式转发；上游服务已抽象为 `provider.ChatProvider` 接口，客户端通过请求体中的 `model` 字段选择已注册的上游实现。
+当前进度：**M1 单上游聊天代理 + 模型路由抽象 + 请求级观测**。已完成 M0 工程骨架（配置、日志、健康检查、优雅退出、API Key 鉴权），接入 DeepSeek 的 OpenAI 兼容接口，实现 `POST /v1/chat/completions` 的非流式转发与 SSE 流式转发；上游服务已抽象为 `provider.ChatProvider` 接口，客户端通过请求体中的 `model` 字段选择已注册的上游实现；请求日志已加入 `request_id`、模型与 token 用量记录。
 
 ## 目录结构
 
@@ -18,6 +18,7 @@
 │   ├── server/              # HTTP 路由、鉴权中间件、聊天代理 handler、超时、优雅关闭
 │   ├── router/              # 模型名 -> 上游实现的路由表
 │   ├── provider/            # ChatProvider 接口与 DeepSeek/OpenAI 兼容实现
+│   ├── usage/               # 从上游 JSON/SSE 响应中提取 token 用量
 │   └── store/               # （M3）数据持久化
 ├── .env.example             # 本地配置模板（可提交）
 ├── go.mod
@@ -129,6 +130,36 @@ SPARK_LOG_FILE=logs/spark-switch.log
 - `.env` 加载、配置解析等发生在日志器创建之前的错误，由 `slog` 默认 logger 输出到 stderr，不会写入日志文件；
 - 日志文件无法打开（例如目录无权限）时启动会直接失败，避免“以为在落盘，其实没有”；
 - 日志按行追加写入没有加锁，同一台机器上多个进程同时写同一个文件可能导致行交错，生产环境应由单一进程/日志系统负责。
+
+### 请求日志与 token 用量
+
+访问日志中间件为每个请求做以下事情：
+
+- 生成 32 位十六进制随机 `request_id`（16 字节 `crypto/rand`），并在响应头 `X-Request-ID` 中返回；客户端报障时可以用它定位日志；
+- 为请求创建带 `request_id` 的子 logger，handler 的错误日志和最终访问日志都会带上这个字段；
+- 请求完成后输出一条结构化“请求完成”日志，包含 `method`、`path`、`status`、`duration_ms`、`remote_addr`；
+- 对聊天请求额外记录 `model`、`usage_found`；上游返回 usage 时再记录 `prompt_tokens`、`completion_tokens`、`total_tokens`、`cached_tokens`、`reasoning_tokens`。
+
+示例（单行结构日志，字段顺序可能略有不同）：
+
+```text
+time=... level=INFO msg=请求完成 request_id=... method=POST path=/v1/chat/completions status=200 duration_ms=123 remote_addr=... model=deepseek-flash usage_found=true prompt_tokens=31 completion_tokens=97 total_tokens=128 cached_tokens=0 reasoning_tokens=46
+```
+
+用量来源：
+
+- 非流式响应：解析上游 JSON 顶层的 `usage` 字段；
+- 流式响应：边转发 SSE 边用 `io.TeeReader` 收集 `data:` 块，解析最后一个包含 `usage` 的对象；
+- 如果上游没有返回 usage（例如流式请求未要求返回用量），日志会记录 `usage_found=false`，当前不做本地 token 估算。
+
+重要限制：
+
+- 只记录元信息和用量，不记录请求体、响应体、提示词内容、Authorization 或任何 API Key；
+- 当前用量和请求日志只写入结构化日志（stdout 与可选的 `SPARK_LOG_FILE`），还没有写入数据库，也还没有费用计算和按用户统计；
+- 非流式响应会先完整读取并解析 usage 后再写回客户端；流式响应不缓存整段内容；
+- 上游自己的 `X-Request-ID` 会被忽略，网关始终使用自己生成的 ID，避免同一次请求出现两个不同的关联 ID。
+
+后续接入数据库后，可以复用同一个 `usage.Usage` 写入请求日志/用量表，用于配额与计费。
 
 ## API 鉴权（开发阶段）
 
@@ -269,10 +300,10 @@ $body | curl.exe -N -sS -X POST http://localhost:8080/v1/chat/completions `
   - 上游网络错误：502；上游超时：504；
   - 上游其他状态（如 400、429、5xx）：状态码和响应体原样透传。
 - **超时与取消**：上游 HTTP Client 不设置会掐断 SSE 的总超时，只设置拨号、TLS、响应头超时；调用方的 `context` 会传递到上游请求，客户端断开时上游请求随之取消。
-- **日志**：不记录请求体（可能包含用户提示词），也不记录上游 API Key；只记录请求方法、路径、状态码等元信息。
-- **尚未实现**：模型别名/上游模型名改写、多上游渠道与权重优先级、重试/故障转移、用户与计费、请求日志持久化；这些在后续 M2/M3 中实现。
+- **日志**：不记录请求体（可能包含用户提示词）、响应体和上游 API Key；访问日志记录 request_id、方法、路径、状态码、耗时、模型与 token 用量，详见“日志”章节。
+- **尚未实现**：模型别名/上游模型名改写、多上游渠道与权重优先级、重试/故障转移、请求日志与用量落库、用户与计费；这些在后续 M2/M3 中实现。
 
-实现位置：上游接口在 `internal/provider/provider.go`，DeepSeek 客户端在 `internal/provider/client.go`，模型路由在 `internal/router/router.go`，聊天代理 handler 在 `internal/server/chat.go`，鉴权在 `internal/server/auth.go`，HTTP 路由注册在 `internal/server/server.go`。
+实现位置：上游接口在 `internal/provider/provider.go`，DeepSeek 客户端在 `internal/provider/client.go`，模型路由在 `internal/router/router.go`，token 用量解析在 `internal/usage/usage.go`，聊天代理 handler 在 `internal/server/chat.go`，鉴权在 `internal/server/auth.go`，HTTP 路由注册在 `internal/server/server.go`。
 
 ## 构建与测试
 
@@ -289,6 +320,7 @@ go test -race ./...   # 需要 C 编译器（mingw-w64），没有时可先跳�
 - **启动失败就退出**：配置或端口错误立即返回，不带着问题运行。
 - **配置分层**：`.env` 只负责补充环境变量，类型解析和校验集中在 `config.Load()`。
 - **context 控制生命周期**：`signal.NotifyContext` 把退出信号变成 `ctx.Done()`；优雅关闭使用新的 `context.WithTimeout`。
+- **请求级观测**：`accessLog` 生成 `request_id` 并通过 context 传递请求状态；handler 只把模型和 usage 写入状态，最后由中间件统一输出一条“请求完成”日志。
 - **goroutine + channel**：`server.Run` 把阻塞的 `ListenAndServe` 放进 goroutine，用 channel 传回错误。
 - **依赖从外部传入**：`New(cfg, logger, authenticator, modelRouter)` 手工装配依赖，明确、可测试，暂时不需要 DI 框架。
 - **面向接口**：`provider.ChatProvider` 定义上游能力，DeepSeek 客户端实现它；新增上游只需实现接口并注册到路由器，聊天 handler 不用改。
@@ -302,5 +334,5 @@ go test -race ./...   # 需要 C 编译器（mingw-w64），没有时可先跳�
 1. 支持多个上游渠道（如 DeepSeek 多 Key / 多个 OpenAI 兼容服务），增加权重与优先级；
 2. 模型别名映射（对外模型名 → 上游真实模型名）；
 3. 在尚未向客户端写出任何字节之前做有限重试与失败转移；
-4. 记录请求日志、token 用量与费用，不记录提示词正文；
-5. 增加 request ID 与更完整的可观测性指标。
+4. 将请求日志与 token 用量落库，增加费用计算与按用户统计（不记录提示词正文）；
+5. 增加更完整的可观测性指标（如 Prometheus）。

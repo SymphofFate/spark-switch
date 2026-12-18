@@ -13,6 +13,7 @@ import (
 
 	"github.com/SymphofFate/spark-switch/internal/provider"
 	"github.com/SymphofFate/spark-switch/internal/router"
+	"github.com/SymphofFate/spark-switch/internal/usage"
 )
 
 // maxChatRequestBodyBytes 限制单次聊天请求体的大小（10 MiB）。
@@ -46,8 +47,16 @@ var hopByHopHeaders = map[string]struct{}{
 //   - 调用方的 context 会传递给上游，客户端断开时上游请求随之取消。
 //
 // handler 只依赖 Router 抽象的“按模型查找上游”，不关心上游具体是 DeepSeek 还是其他服务。
-func handleChatCompletions(modelRouter *router.Router, logger *slog.Logger) http.HandlerFunc {
+func handleChatCompletions(modelRouter *router.Router, baseLogger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// 取出 accessLog 创建的请求状态；如果绕过中间件直接调用 handler，state 可能为 nil。
+		// 使用带 request_id 的 logger，让 handler 的错误日志和最终访问日志可以关联。
+		state := requestStateFromContext(r.Context())
+		logger := baseLogger
+		if state != nil && state.Logger != nil {
+			logger = state.Logger
+		}
+
 		// 1. 读取请求体并限制大小。
 		// MaxBytesReader 在读取超过上限时返回 *http.MaxBytesError，需要单独映射成 413。
 		r.Body = http.MaxBytesReader(w, r.Body, maxChatRequestBodyBytes)
@@ -75,6 +84,9 @@ func handleChatCompletions(modelRouter *router.Router, logger *slog.Logger) http
 		if strings.TrimSpace(requestMeta.Model) == "" {
 			writeJSONError(w, http.StatusBadRequest, "model is required")
 			return
+		}
+		if state != nil {
+			state.Model = requestMeta.Model
 		}
 
 		upstream, err := modelRouter.Resolve(requestMeta.Model)
@@ -126,39 +138,73 @@ func handleChatCompletions(modelRouter *router.Router, logger *slog.Logger) http
 			return
 		}
 
-		// 5. 透传上游状态码和响应头（过滤逐跳头与 Content-Length）。
-		copyResponseHeaders(w.Header(), resp.Header)
-		w.WriteHeader(resp.StatusCode)
-
-		// 6. 透传响应体。SSE 每读到一块就 Flush；普通 JSON 则按普通方式写出。
+		// 5. 根据 Content-Type 选择流式或非流式转发，并提取上游返回的 token 用量。
+		//    用量只写入请求日志（后续可以扩展为落库/计费），不修改返回给调用方的响应体。
 		streaming := strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
-		if err := proxyResponseBody(w, resp.Body, streaming); err != nil {
-			// 状态码和部分响应体可能已经写出，此时不能再改状态码，只能记录日志。
+		if streaming {
+			copyResponseHeaders(w.Header(), resp.Header)
+			w.WriteHeader(resp.StatusCode)
+
+			// 边转发边解析 SSE 中的 usage，不缓存整个流式响应。
+			collector := usage.NewSSECollector()
+			err := proxySSEBody(w, io.TeeReader(resp.Body, collector))
+			if u, ok := collector.Usage(); ok && state != nil {
+				state.Usage = u
+				state.UsageFound = true
+			}
+			if err != nil {
+				// 状态码和部分响应体可能已经写出，此时不能再改状态码，只能记录日志。
+				if r.Context().Err() != nil {
+					logger.Debug("客户端取消后终止响应转发", "path", r.URL.Path)
+					return
+				}
+				logger.Error("转发上游响应失败",
+					"error", err,
+					"status", resp.StatusCode,
+					"path", r.URL.Path,
+				)
+			}
+			return
+		}
+
+		// 非流式响应：先完整读取，才能解析 JSON 中的 usage。
+		// 在尚未向客户端写出响应头之前读取失败，仍可以返回 502。
+		responseBody, err := io.ReadAll(resp.Body)
+		if err != nil {
 			if r.Context().Err() != nil {
-				logger.Debug("客户端取消后终止响应转发", "path", r.URL.Path)
+				logger.Debug("客户端取消后终止读取上游响应", "path", r.URL.Path)
 				return
 			}
-			logger.Error("转发上游响应失败",
-				"error", err,
-				"status", resp.StatusCode,
-				"path", r.URL.Path,
-			)
+			logger.Error("读取上游响应失败", "error", err, "path", r.URL.Path)
+			writeJSONError(w, http.StatusBadGateway, "failed to read upstream response")
+			return
+		}
+		if u, ok := usage.FromJSON(responseBody); ok && state != nil {
+			state.Usage = u
+			state.UsageFound = true
+		}
+
+		copyResponseHeaders(w.Header(), resp.Header)
+		w.WriteHeader(resp.StatusCode)
+		if _, err := w.Write(responseBody); err != nil {
+			if r.Context().Err() != nil {
+				logger.Debug("客户端取消后写出响应失败", "path", r.URL.Path)
+				return
+			}
+			logger.Error("写出上游响应失败", "error", err, "path", r.URL.Path)
 		}
 	}
 }
 
-// proxyResponseBody 把上游响应体复制给调用方。
-// streaming 为 true 时，每写一块就调用 Flush，让 SSE 数据立即到达客户端。
-func proxyResponseBody(w http.ResponseWriter, body io.Reader, streaming bool) error {
+// proxySSEBody 把上游 SSE 响应体复制给调用方，每写一块就调用 Flush，
+// 让 SSE 数据立即到达客户端。
+func proxySSEBody(w http.ResponseWriter, body io.Reader) error {
 	buf := make([]byte, 32*1024)
 
 	// ResponseController 是 Go 1.20+ 访问 ResponseWriter 可选能力的统一入口。
 	// 即使 ResponseWriter 被中间件包装（例如 accessLog 的 statusRecorder），
 	// 只要包装实现了 Unwrap()，ResponseController 也能找到底层的 Flush 能力。
-	var controller *http.ResponseController
-	if streaming {
-		controller = http.NewResponseController(w)
-	}
+	controller := http.NewResponseController(w)
 
 	for {
 		n, readErr := body.Read(buf)
@@ -166,10 +212,8 @@ func proxyResponseBody(w http.ResponseWriter, body io.Reader, streaming bool) er
 			if _, err := w.Write(buf[:n]); err != nil {
 				return fmt.Errorf("写出响应: %w", err)
 			}
-			if streaming {
-				if err := controller.Flush(); err != nil {
-					return fmt.Errorf("刷新响应: %w", err)
-				}
+			if err := controller.Flush(); err != nil {
+				return fmt.Errorf("刷新响应: %w", err)
 			}
 		}
 		if readErr != nil {
@@ -181,8 +225,9 @@ func proxyResponseBody(w http.ResponseWriter, body io.Reader, streaming bool) er
 	}
 }
 
-// copyResponseHeaders 把上游响应头复制到网关响应，过滤逐跳头和 Content-Length。
-// Content-Length 交给 net/http 根据实际写出的内容重新决定（可能是 chunked）。
+// copyResponseHeaders 把上游响应头复制到网关响应，过滤逐跳头、Content-Length 和上游的 X-Request-ID。
+// Content-Length 交给 net/http 根据实际写出的内容重新决定（可能是 chunked）；
+// X-Request-ID 使用 accessLog 中间件为网关生成的 ID，避免响应头里出现两个不同来源的 request_id。
 func copyResponseHeaders(dst, src http.Header) {
 	// Connection 头里可能列出其他逐跳头（如 "Connection: keep-alive, X-Custom"），
 	// 这些被点名的头同样不能转发。
@@ -204,7 +249,7 @@ func copyResponseHeaders(dst, src http.Header) {
 		if _, ok := connectionHeaders[canonical]; ok {
 			continue
 		}
-		if canonical == "Content-Length" {
+		if canonical == "Content-Length" || canonical == "X-Request-Id" {
 			continue
 		}
 		for _, value := range values {

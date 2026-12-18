@@ -188,6 +188,8 @@ func TestChatCompletionsForwardsRequest(t *testing.T) {
 
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Upstream-Header", "yes")
+		// 上游自己的 X-Request-ID 不应覆盖网关为本次请求生成的 ID。
+		w.Header().Set("X-Request-ID", "upstream-request-id")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, responseBody)
 	}))
@@ -217,6 +219,9 @@ func TestChatCompletionsForwardsRequest(t *testing.T) {
 	}
 	if got := rec.Header().Get("X-Upstream-Header"); got != "yes" {
 		t.Fatalf("上游响应头未透传，X-Upstream-Header = %q", got)
+	}
+	if got := rec.Header().Get("X-Request-ID"); got == "" || got == "upstream-request-id" {
+		t.Fatalf("响应应保留网关生成的 X-Request-ID，实际为 %q", got)
 	}
 
 	got := <-captured
