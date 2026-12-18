@@ -16,6 +16,8 @@ func clearEnv(t *testing.T) {
 	t.Setenv(EnvLogLevel, "")
 	t.Setenv(EnvLogFile, "")
 	t.Setenv(EnvAPIKey, "")
+	t.Setenv(EnvUpstreamBaseURL, "")
+	t.Setenv(EnvUpstreamAPIKey, "")
 	t.Setenv(EnvShutdownTimeout, "")
 }
 
@@ -40,6 +42,8 @@ func TestLoadOverrides(t *testing.T) {
 	t.Setenv(EnvLogLevel, "DEBUG") // 验证大小写不敏感
 	t.Setenv(EnvLogFile, "logs/test.log")
 	t.Setenv(EnvAPIKey, "AbCdEf1234567890")
+	t.Setenv(EnvUpstreamBaseURL, "http://127.0.0.1:9000/v1")
+	t.Setenv(EnvUpstreamAPIKey, "upstream-test-key")
 	t.Setenv(EnvShutdownTimeout, "3s")
 
 	cfg, err := Load()
@@ -52,6 +56,8 @@ func TestLoadOverrides(t *testing.T) {
 		LogLevel:        slog.LevelDebug,
 		LogFile:         "logs/test.log",
 		APIKey:          "AbCdEf1234567890",
+		UpstreamBaseURL: "http://127.0.0.1:9000/v1",
+		UpstreamAPIKey:  "upstream-test-key",
 		ShutdownTimeout: 3 * time.Second,
 	}
 	if cfg != want {

@@ -27,6 +27,12 @@ const (
 	// EnvAPIKey 是调用业务 API（/v1/...）时使用的访问 Key。
 	// 当前阶段使用配置中的固定值；后续接入用户体系后由数据库中的用户 Key 取代。
 	EnvAPIKey = "SPARK_API_KEY"
+	// EnvUpstreamBaseURL 是上游模型服务的 Base URL。
+	// 默认使用 DeepSeek 的 OpenAI 兼容接口：https://api.deepseek.com
+	EnvUpstreamBaseURL = "SPARK_UPSTREAM_BASE_URL"
+	// EnvUpstreamAPIKey 是访问上游模型服务的 API Key（当前即 DeepSeek API Key）。
+	// 它和 SPARK_API_KEY 是两把不同的 Key：前者用于访问上游，后者用于校验调用方。
+	EnvUpstreamAPIKey = "SPARK_UPSTREAM_API_KEY"
 	// EnvShutdownTimeout 是优雅关闭的最长等待时间，使用 Go 的时长格式，如 "10s"、"500ms"。
 	EnvShutdownTimeout = "SPARK_SHUTDOWN_TIMEOUT"
 )
@@ -40,6 +46,8 @@ type Config struct {
 	LogLevel        slog.Level
 	LogFile         string
 	APIKey          string
+	UpstreamBaseURL string
+	UpstreamAPIKey  string
 	ShutdownTimeout time.Duration
 }
 
@@ -50,6 +58,8 @@ func Default() Config {
 		LogLevel:        slog.LevelInfo,
 		LogFile:         "", // 默认只输出到控制台；需要落盘时配置 SPARK_LOG_FILE
 		APIKey:          "", // 默认不内置 Key；不配置时业务 API 会拒绝所有请求（fail closed）
+		UpstreamBaseURL: "https://api.deepseek.com",
+		UpstreamAPIKey:  "", // 上游 Key 不内置默认值；未配置时聊天代理返回 503
 		ShutdownTimeout: 10 * time.Second,
 	}
 }
@@ -70,6 +80,14 @@ func Load() (Config, error) {
 
 	if v, ok := os.LookupEnv(EnvAPIKey); ok && v != "" {
 		cfg.APIKey = strings.TrimSpace(v)
+	}
+
+	if v, ok := os.LookupEnv(EnvUpstreamBaseURL); ok && v != "" {
+		cfg.UpstreamBaseURL = strings.TrimSpace(v)
+	}
+
+	if v, ok := os.LookupEnv(EnvUpstreamAPIKey); ok && v != "" {
+		cfg.UpstreamAPIKey = strings.TrimSpace(v)
 	}
 
 	if v, ok := os.LookupEnv(EnvLogLevel); ok && v != "" {
