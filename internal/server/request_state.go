@@ -18,7 +18,8 @@ import (
 // 只有处理当前请求的 goroutine 会写这些字段，accessLog 在 ServeHTTP 返回之后才读取，
 // 因此不需要加锁。
 type requestState struct {
-	Logger *slog.Logger // 已经带有 request_id 字段的请求级 logger
+	RequestID string
+	Logger    *slog.Logger // 已经带有 request_id 字段的请求级 logger
 
 	Model      string
 	Usage      usage.Usage

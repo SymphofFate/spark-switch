@@ -2,7 +2,7 @@
 
 一个用 Go 从零实现的 AI 中转站（AI API 网关）。目标是把多个上游模型服务的请求统一成一套 API，并逐步支持渠道路由、计费、限流与可观测性。
 
-当前进度：**M1 单上游聊天代理 + 模型路由抽象 + 请求级观测**。已完成 M0 工程骨架（配置、日志、健康检查、优雅退出、API Key 鉴权），接入 DeepSeek 的 OpenAI 兼容接口，实现 `POST /v1/chat/completions` 的非流式转发与 SSE 流式转发；上游服务已抽象为 `provider.ChatProvider` 接口，客户端通过请求体中的 `model` 字段选择已注册的上游实现；请求日志已加入 `request_id`、模型与 token 用量记录。
+当前进度：**M1 单上游聊天代理 + 模型路由抽象 + 请求级观测**。已完成 M0 工程骨架（配置、日志、健康检查、优雅退出、API Key 鉴权），接入 DeepSeek 的 OpenAI 兼容接口，实现 `POST /v1/chat/completions` 的非流式转发与 SSE 流式转发；上游服务已抽象为 `provider.ChatProvider` 接口，客户端通过请求体中的 `model` 字段选择已注册的上游实现；请求日志已加入 `request_id`、模型与 token 用量记录，并写入本地 MySQL 的 `switch` 数据库。
 
 ## 目录结构
 
@@ -19,7 +19,7 @@
 │   ├── router/              # 模型名 -> 上游实现的路由表
 │   ├── provider/            # ChatProvider 接口与 DeepSeek/OpenAI 兼容实现
 │   ├── usage/               # 从上游 JSON/SSE 响应中提取 token 用量
-│   └── store/               # （M3）数据持久化
+│   └── store/               # MySQL 存储（请求日志/用量、内嵌迁移）
 ├── .env.example             # 本地配置模板（可提交）
 ├── go.mod
 ├── go.sum                   # 第三方依赖的校验和
@@ -75,6 +75,7 @@ curl.exe -H "Authorization: Bearer h0B1AXN34yUmK4xr" http://localhost:8080/v1/pi
 | `SPARK_UPSTREAM_BASE_URL` | `https://api.deepseek.com` | 上游 OpenAI 兼容接口 BaseURL |
 | `SPARK_UPSTREAM_API_KEY` | 空（聊天代理返回 503） | 上游 DeepSeek API Key，不要提交到仓库 |
 | `SPARK_MODEL_ROUTES` | `deepseek-flash=deepseek,deepseek-v4-pro=deepseek` | 客户端 `model` 到上游实现名称的路由表，多个用逗号分隔 |
+| `SPARK_MYSQL_DSN` | 空（不落库，仅结构化日志） | MySQL 连接串；配置后聊天请求日志与用量写入 `switch.request_logs` |
 | `SPARK_SHUTDOWN_TIMEOUT` | `10s` | 优雅关闭最长等待时间 |
 
 ### 本地开发：使用 `.env`
@@ -101,9 +102,9 @@ go run ./cmd/spark-switch
 Remove-Item Env:SPARK_HTTP_ADDR, Env:SPARK_LOG_LEVEL
 ```
 
-### 后续：数据库配置
+### 数据库配置
 
-生产环境应直接由部署平台注入环境变量，不要把 `.env` 当作生产配置或密钥仓库。后续引入数据库时，在 `config.Config` 中增加字段并读取相应环境变量即可，例如 `SPARK_DB_DSN`；`.env.example` 里增加对应模板，本地开发同样能通过 `.env` 生效。
+请求日志与 token 用量使用 MySQL 存储，通过 `SPARK_MYSQL_DSN` 配置；未配置时不落库，只保留结构化日志，详见下方“MySQL 存储”。生产环境请由部署平台注入 DSN，不要把真实账号密码写进 `.env.example` 或仓库。
 
 ## 日志
 
@@ -155,15 +156,47 @@ time=... level=INFO msg=请求完成 request_id=... method=POST path=/v1/chat/co
 重要限制：
 
 - 只记录元信息和用量，不记录请求体、响应体、提示词内容、Authorization 或任何 API Key；
-- 当前用量和请求日志只写入结构化日志（stdout 与可选的 `SPARK_LOG_FILE`），还没有写入数据库，也还没有费用计算和按用户统计；
+- 结构化日志始终输出；如果配置了 `SPARK_MYSQL_DSN`，聊天请求的日志和用量还会写入 MySQL 的 `request_logs` 表；
+- 请求日志写入数据库发生在模型响应写出之后；数据库写入失败只记录错误日志，不会把已经成功的模型响应改成失败；
 - 非流式响应会先完整读取并解析 usage 后再写回客户端；流式响应不缓存整段内容；
 - 上游自己的 `X-Request-ID` 会被忽略，网关始终使用自己生成的 ID，避免同一次请求出现两个不同的关联 ID。
 
-后续接入数据库后，可以复用同一个 `usage.Usage` 写入请求日志/用量表，用于配额与计费。
+## MySQL 存储
+
+本地使用 MySQL 8.0 的 `switch` 数据库保存请求日志与 token 用量。连接信息通过 `SPARK_MYSQL_DSN` 配置，只放在本地 `.env` 或部署环境的 Secret 中，不要提交到仓库：
+
+```dotenv
+SPARK_MYSQL_DSN=user:password@tcp(127.0.0.1:3306)/switch?charset=utf8mb4&parseTime=true&loc=UTC
+```
+
+服务启动时会：
+
+1. 打开 MySQL 连接池并调用 `Ping` 验证连接，连接失败则启动失败；
+2. 执行 `internal/store/migrations` 下的内嵌 SQL 迁移，并把已执行版本记录到 `schema_migrations`；
+3. 每次聊天请求处理完成后，把一条记录写入 `request_logs`。
+
+`request_logs` 只保存元信息和用量：`request_id`、`model`、`status_code`、`duration_ms`、`usage_found`、`prompt_tokens`、`completion_tokens`、`total_tokens`、`cached_tokens`、`reasoning_tokens`、`created_at`，不保存提示词、响应体或密钥。
+
+未配置 `SPARK_MYSQL_DSN` 时服务仍可启动，但启动日志会打印告警，请求日志与用量不会写入数据库。查看已记录的数据可以在 MySQL 中执行：
+
+```sql
+SELECT request_id, model, status_code, duration_ms,
+       prompt_tokens, completion_tokens, total_tokens, created_at
+FROM request_logs
+ORDER BY id DESC
+LIMIT 20;
+```
+
+说明：
+
+- 只有带 `model` 的聊天请求会写入 `request_logs`；`/healthz`、`/v1/ping` 以及未解析出模型就失败的请求不会入库；
+- 落库使用独立的 context 和 2 秒超时，写库失败只记录 `写入请求日志失败` 错误日志，不影响已经返回给客户端的模型响应；
+- 当前使用 `database/sql` + `github.com/go-sql-driver/mysql`，没有引入 ORM；迁移文件为 `internal/store/migrations/0001_create_request_logs.sql`；
+- 本地开发使用 root 账号只是为了方便，生产环境应使用最小权限的专用账号，并把 DSN 放进 Secret 管理。
 
 ## API 鉴权（开发阶段）
 
-当前还没有用户表和数据库，先用一把固定的开发用 API Key 保护所有 `/v1/` 业务接口。
+当前还没有用户表（MySQL 目前只用于持久化请求日志与用量），先用一把固定的开发用 API Key 保护所有 `/v1/` 业务接口。
 
 **当前固定 Key：**
 
@@ -301,9 +334,9 @@ $body | curl.exe -N -sS -X POST http://localhost:8080/v1/chat/completions `
   - 上游其他状态（如 400、429、5xx）：状态码和响应体原样透传。
 - **超时与取消**：上游 HTTP Client 不设置会掐断 SSE 的总超时，只设置拨号、TLS、响应头超时；调用方的 `context` 会传递到上游请求，客户端断开时上游请求随之取消。
 - **日志**：不记录请求体（可能包含用户提示词）、响应体和上游 API Key；访问日志记录 request_id、方法、路径、状态码、耗时、模型与 token 用量，详见“日志”章节。
-- **尚未实现**：模型别名/上游模型名改写、多上游渠道与权重优先级、重试/故障转移、请求日志与用量落库、用户与计费；这些在后续 M2/M3 中实现。
+- **尚未实现**：模型别名/上游模型名改写、多上游渠道与权重优先级、重试/故障转移、用户体系、用量统计与费用计算；这些在后续 M2/M3 中实现。
 
-实现位置：上游接口在 `internal/provider/provider.go`，DeepSeek 客户端在 `internal/provider/client.go`，模型路由在 `internal/router/router.go`，token 用量解析在 `internal/usage/usage.go`，聊天代理 handler 在 `internal/server/chat.go`，鉴权在 `internal/server/auth.go`，HTTP 路由注册在 `internal/server/server.go`。
+实现位置：上游接口在 `internal/provider/provider.go`，DeepSeek 客户端在 `internal/provider/client.go`，模型路由在 `internal/router/router.go`，token 用量解析在 `internal/usage/usage.go`，MySQL 存储在 `internal/store/`，聊天代理 handler 在 `internal/server/chat.go`，鉴权在 `internal/server/auth.go`，HTTP 路由注册在 `internal/server/server.go`。
 
 ## 构建与测试
 
@@ -322,7 +355,8 @@ go test -race ./...   # 需要 C 编译器（mingw-w64），没有时可先跳�
 - **context 控制生命周期**：`signal.NotifyContext` 把退出信号变成 `ctx.Done()`；优雅关闭使用新的 `context.WithTimeout`。
 - **请求级观测**：`accessLog` 生成 `request_id` 并通过 context 传递请求状态；handler 只把模型和 usage 写入状态，最后由中间件统一输出一条“请求完成”日志。
 - **goroutine + channel**：`server.Run` 把阻塞的 `ListenAndServe` 放进 goroutine，用 channel 传回错误。
-- **依赖从外部传入**：`New(cfg, logger, authenticator, modelRouter)` 手工装配依赖，明确、可测试，暂时不需要 DI 框架。
+- **依赖从外部传入**：`New(cfg, logger, authenticator, modelRouter, requestLogs)` 手工装配依赖，明确、可测试，暂时不需要 DI 框架。
+- **存储接口隔离**：访问日志中间件只依赖 `store.RequestLogWriter` 接口，测试用内存实现，生产使用 MySQLStore；数据库访问不散落在 handler 里。
 - **面向接口**：`provider.ChatProvider` 定义上游能力，DeepSeek 客户端实现它；新增上游只需实现接口并注册到路由器，聊天 handler 不用改。
 - **多目标日志**：用 `io.MultiWriter` 同时写控制台和文件；用 `slog.Handler` 切换输出格式，日志调用处不用改。
 - **中间件是函数**：`accessLog(logger)(mux)`、`requireAPIKey(authenticator)(apiMux)` 都返回一个新的 `http.Handler`，不依赖第三方框架。
@@ -334,5 +368,5 @@ go test -race ./...   # 需要 C 编译器（mingw-w64），没有时可先跳�
 1. 支持多个上游渠道（如 DeepSeek 多 Key / 多个 OpenAI 兼容服务），增加权重与优先级；
 2. 模型别名映射（对外模型名 → 上游真实模型名）；
 3. 在尚未向客户端写出任何字节之前做有限重试与失败转移；
-4. 将请求日志与 token 用量落库，增加费用计算与按用户统计（不记录提示词正文）；
+4. 基于 `request_logs` 增加用量查询、费用计算与按用户/模型的统计（不记录提示词正文）；
 5. 增加更完整的可观测性指标（如 Prometheus）。

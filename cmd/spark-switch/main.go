@@ -19,6 +19,7 @@ import (
 	"github.com/SymphofFate/spark-switch/internal/provider"
 	"github.com/SymphofFate/spark-switch/internal/router"
 	"github.com/SymphofFate/spark-switch/internal/server"
+	"github.com/SymphofFate/spark-switch/internal/store"
 )
 
 // main 只保留“最后一道错误出口”。
@@ -117,6 +118,27 @@ func run() error {
 		return fmt.Errorf("初始化模型路由: %w", err)
 	}
 
+	// 3.4 初始化 MySQL 存储（可选）。
+	// 配置了 SPARK_MYSQL_DSN 时，启动阶段会校验连接并执行内嵌迁移；
+	// 未配置时服务仍可运行，只是请求日志和 token 用量只写结构化日志，不落库。
+	var mysqlStore *store.MySQLStore
+	var requestLogs store.RequestLogWriter
+	if cfg.MySQLDSN == "" {
+		logger.Warn("未配置 SPARK_MYSQL_DSN，请求日志与 token 用量不会写入数据库")
+	} else {
+		mysqlStore, err = store.OpenMySQL(context.Background(), cfg.MySQLDSN)
+		if err != nil {
+			return fmt.Errorf("初始化 MySQL 存储: %w", err)
+		}
+		requestLogs = mysqlStore
+		// defer 在 run 返回前执行；它比日志文件清理 defer 更晚注册，因此会先关闭。
+		defer func() {
+			if err := mysqlStore.Close(); err != nil {
+				fmt.Fprintf(os.Stderr, "关闭 MySQL 连接失败: %v\n", err)
+			}
+		}()
+	}
+
 	logger.Info("配置加载完成",
 		"addr", cfg.HTTPAddr,
 		"log_level", cfg.LogLevel.String(),
@@ -126,6 +148,7 @@ func run() error {
 		"upstream_base_url", cfg.UpstreamBaseURL,
 		"upstream_configured", cfg.UpstreamAPIKey != "",
 		"models", modelRouter.Models(),
+		"mysql_enabled", cfg.MySQLDSN != "", // 同样不记录 DSN，避免泄露数据库密码
 	)
 
 	// 4. 把系统信号转换成 context 的取消信号。
@@ -138,7 +161,7 @@ func run() error {
 	defer stop() // 程序退出时释放信号监听资源
 
 	// 5. 组装并启动 HTTP 服务。New 只做组装，Run 才真正监听端口。
-	srv := server.New(cfg, logger, authenticator, modelRouter)
+	srv := server.New(cfg, logger, authenticator, modelRouter, requestLogs)
 	logger.Info("HTTP 服务启动", "addr", cfg.HTTPAddr)
 	if err := srv.Run(ctx); err != nil {
 		// 先通过配置好的 logger 记录一次，保证错误也会进入日志文件；

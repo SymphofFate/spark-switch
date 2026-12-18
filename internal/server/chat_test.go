@@ -96,7 +96,7 @@ func TestChatCompletionsRoutesByModel(t *testing.T) {
 		t.Fatalf("创建测试模型路由器失败: %v", err)
 	}
 
-	handler := NewHandler(discardLogger(), auth.New(testClientAPIKey), modelRouter)
+	handler := newTestHandler(discardLogger(), auth.New(testClientAPIKey), modelRouter)
 
 	steps := []struct {
 		model      string
@@ -143,7 +143,7 @@ func TestChatCompletionsRejectsUnsupportedModel(t *testing.T) {
 		t.Fatalf("创建测试模型路由器失败: %v", err)
 	}
 
-	handler := NewHandler(discardLogger(), auth.New(testClientAPIKey), modelRouter)
+	handler := newTestHandler(discardLogger(), auth.New(testClientAPIKey), modelRouter)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, newChatRequest(t, `{"model":"model-x","messages":[]}`))
 
@@ -195,7 +195,7 @@ func TestChatCompletionsForwardsRequest(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	handler := NewHandler(
+	handler := newTestHandler(
 		discardLogger(),
 		auth.New(testClientAPIKey),
 		newGatewayRouter(t, upstream.URL, testUpstreamAPIKey, "deepseek-flash"),
@@ -246,7 +246,7 @@ func TestChatCompletionsForwardsRequest(t *testing.T) {
 }
 
 func TestChatCompletionsRejectsInvalidRequestBodies(t *testing.T) {
-	handler := NewHandler(
+	handler := newTestHandler(
 		discardLogger(),
 		auth.New(testClientAPIKey),
 		newGatewayRouter(t, "http://127.0.0.1:1", testUpstreamAPIKey, "deepseek-flash"),
@@ -289,7 +289,7 @@ func TestChatCompletionsRequiresAPIKey(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	handler := NewHandler(
+	handler := newTestHandler(
 		discardLogger(),
 		auth.New(testClientAPIKey),
 		newGatewayRouter(t, upstream.URL, testUpstreamAPIKey, "deepseek-flash"),
@@ -308,7 +308,7 @@ func TestChatCompletionsRequiresAPIKey(t *testing.T) {
 }
 
 func TestChatCompletionsUpstreamNotConfigured(t *testing.T) {
-	handler := NewHandler(
+	handler := newTestHandler(
 		discardLogger(),
 		auth.New(testClientAPIKey),
 		newGatewayRouter(t, "https://api.deepseek.com", "", "deepseek-flash"),
@@ -335,7 +335,7 @@ func TestChatCompletionsUpstreamUnavailable(t *testing.T) {
 	upstreamURL := upstream.URL
 	upstream.Close()
 
-	handler := NewHandler(
+	handler := newTestHandler(
 		discardLogger(),
 		auth.New(testClientAPIKey),
 		newGatewayRouter(t, upstreamURL, testUpstreamAPIKey, "deepseek-flash"),
@@ -364,7 +364,7 @@ func TestChatCompletionsMapsUpstreamAuthFailure(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	handler := NewHandler(
+	handler := newTestHandler(
 		discardLogger(),
 		auth.New(testClientAPIKey),
 		newGatewayRouter(t, upstream.URL, testUpstreamAPIKey, "deepseek-flash"),
@@ -399,7 +399,7 @@ func TestChatCompletionsPassesThroughUpstreamError(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	handler := NewHandler(
+	handler := newTestHandler(
 		discardLogger(),
 		auth.New(testClientAPIKey),
 		newGatewayRouter(t, upstream.URL, testUpstreamAPIKey, "deepseek-flash"),
@@ -452,7 +452,7 @@ func TestChatCompletionsStreamsIncrementally(t *testing.T) {
 		}
 	}))
 
-	gateway := httptest.NewServer(NewHandler(
+	gateway := httptest.NewServer(newTestHandler(
 		discardLogger(),
 		auth.New(testClientAPIKey),
 		newGatewayRouter(t, upstream.URL, testUpstreamAPIKey, "deepseek-flash"),
@@ -570,7 +570,7 @@ func TestChatCompletionsCancelsUpstreamOnClientDisconnect(t *testing.T) {
 	}))
 
 	ctx, cancel := context.WithCancel(context.Background())
-	gateway := httptest.NewServer(NewHandler(
+	gateway := httptest.NewServer(newTestHandler(
 		discardLogger(),
 		auth.New(testClientAPIKey),
 		newGatewayRouter(t, upstream.URL, testUpstreamAPIKey, "deepseek-flash"),

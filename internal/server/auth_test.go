@@ -12,7 +12,7 @@ import (
 func TestPingRequiresAPIKey(t *testing.T) {
 	const key = "AbCdEf1234567890"
 
-	handler := NewHandler(discardLogger(), auth.New(key), newTestRouter(t))
+	handler := newTestHandler(discardLogger(), auth.New(key), newTestRouter(t))
 
 	cases := []struct {
 		name       string
@@ -69,7 +69,7 @@ func TestPingRequiresAPIKey(t *testing.T) {
 
 func TestAPIProtectedWhenNoKeyConfigured(t *testing.T) {
 	// 没有配置任何 Key 时，即使客户端带了 Authorization 也要拒绝（fail closed）。
-	handler := NewHandler(discardLogger(), auth.New(""), newTestRouter(t))
+	handler := newTestHandler(discardLogger(), auth.New(""), newTestRouter(t))
 
 	req := httptest.NewRequest(http.MethodGet, "/v1/ping", nil)
 	req.Header.Set("Authorization", "Bearer anything")
@@ -85,7 +85,7 @@ func TestAPIProtectedWhenNoKeyConfigured(t *testing.T) {
 func TestUnknownV1PathStillRequiresAPIKey(t *testing.T) {
 	// 鉴权中间件挂在 /v1/ 整个路由组上，而不是只挂在 /v1/ping 单个接口上：
 	// 后续新增的业务接口会自动受保护。
-	handler := NewHandler(discardLogger(), auth.New("test-key"), newTestRouter(t))
+	handler := newTestHandler(discardLogger(), auth.New("test-key"), newTestRouter(t))
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/not-exist", nil)
 	rec := httptest.NewRecorder()
