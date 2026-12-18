@@ -37,6 +37,9 @@ const (
 	// model=provider,model2=provider。
 	// 当前只有 deepseek 这一个上游实现，默认暴露 DeepSeek 的模型。
 	EnvModelRoutes = "SPARK_MODEL_ROUTES"
+	// EnvMySQLDSN 是 MySQL 连接 DSN（例如 root:password@tcp(127.0.0.1:3306)/switch?...）。
+	// 为空时不启用请求日志落库，只保留结构化日志。
+	EnvMySQLDSN = "SPARK_MYSQL_DSN"
 	// EnvShutdownTimeout 是优雅关闭的最长等待时间，使用 Go 的时长格式，如 "10s"、"500ms"。
 	EnvShutdownTimeout = "SPARK_SHUTDOWN_TIMEOUT"
 )
@@ -53,6 +56,7 @@ type Config struct {
 	UpstreamBaseURL string
 	UpstreamAPIKey  string
 	ModelRoutes     string
+	MySQLDSN        string
 	ShutdownTimeout time.Duration
 }
 
@@ -67,7 +71,9 @@ func Default() Config {
 		UpstreamAPIKey:  "", // 上游 Key 不内置默认值；未配置时聊天代理返回 503
 		// 默认把 DeepSeek 当前文档中的模型路由到名为 deepseek 的上游实现；
 		// 可通过环境变量覆盖，格式：model=provider,model2=provider。
-		ModelRoutes:     "deepseek-flash=deepseek,deepseek-v4-pro=deepseek",
+		ModelRoutes: "deepseek-flash=deepseek,deepseek-v4-pro=deepseek",
+		// MySQL DSN 不内置默认值；为空时请求日志只写结构化日志，不落库。
+		MySQLDSN:        "",
 		ShutdownTimeout: 10 * time.Second,
 	}
 }
@@ -100,6 +106,10 @@ func Load() (Config, error) {
 
 	if v, ok := os.LookupEnv(EnvModelRoutes); ok && v != "" {
 		cfg.ModelRoutes = strings.TrimSpace(v)
+	}
+
+	if v, ok := os.LookupEnv(EnvMySQLDSN); ok && v != "" {
+		cfg.MySQLDSN = strings.TrimSpace(v)
 	}
 
 	if v, ok := os.LookupEnv(EnvLogLevel); ok && v != "" {
