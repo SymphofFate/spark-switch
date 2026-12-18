@@ -18,6 +18,7 @@ func clearEnv(t *testing.T) {
 	t.Setenv(EnvAPIKey, "")
 	t.Setenv(EnvUpstreamBaseURL, "")
 	t.Setenv(EnvUpstreamAPIKey, "")
+	t.Setenv(EnvModelRoutes, "")
 	t.Setenv(EnvShutdownTimeout, "")
 }
 
@@ -44,6 +45,7 @@ func TestLoadOverrides(t *testing.T) {
 	t.Setenv(EnvAPIKey, "AbCdEf1234567890")
 	t.Setenv(EnvUpstreamBaseURL, "http://127.0.0.1:9000/v1")
 	t.Setenv(EnvUpstreamAPIKey, "upstream-test-key")
+	t.Setenv(EnvModelRoutes, "model-a=deepseek,model-b=other")
 	t.Setenv(EnvShutdownTimeout, "3s")
 
 	cfg, err := Load()
@@ -58,6 +60,7 @@ func TestLoadOverrides(t *testing.T) {
 		APIKey:          "AbCdEf1234567890",
 		UpstreamBaseURL: "http://127.0.0.1:9000/v1",
 		UpstreamAPIKey:  "upstream-test-key",
+		ModelRoutes:     "model-a=deepseek,model-b=other",
 		ShutdownTimeout: 3 * time.Second,
 	}
 	if cfg != want {

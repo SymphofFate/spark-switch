@@ -100,6 +100,7 @@ func TestLoadDotEnvFeedsConfig(t *testing.T) {
 	unsetEnv(t, EnvAPIKey)
 	unsetEnv(t, EnvUpstreamBaseURL)
 	unsetEnv(t, EnvUpstreamAPIKey)
+	unsetEnv(t, EnvModelRoutes)
 	unsetEnv(t, EnvShutdownTimeout)
 
 	path := writeEnvFile(t,
@@ -109,6 +110,7 @@ func TestLoadDotEnvFeedsConfig(t *testing.T) {
 			"SPARK_API_KEY=AbCdEf1234567890\n"+
 			"SPARK_UPSTREAM_BASE_URL=http://127.0.0.1:9000/v1\n"+
 			"SPARK_UPSTREAM_API_KEY=upstream-test-key\n"+
+			"SPARK_MODEL_ROUTES=model-a=deepseek,model-b=other\n"+
 			"SPARK_SHUTDOWN_TIMEOUT=2s\n",
 	)
 
@@ -132,6 +134,7 @@ func TestLoadDotEnvFeedsConfig(t *testing.T) {
 		APIKey:          "AbCdEf1234567890",
 		UpstreamBaseURL: "http://127.0.0.1:9000/v1",
 		UpstreamAPIKey:  "upstream-test-key",
+		ModelRoutes:     "model-a=deepseek,model-b=other",
 		ShutdownTimeout: 2 * time.Second,
 	}
 	if cfg != want {
