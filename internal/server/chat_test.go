@@ -15,6 +15,7 @@ import (
 
 	"github.com/SymphofFate/spark-switch/internal/auth"
 	"github.com/SymphofFate/spark-switch/internal/provider"
+	"github.com/SymphofFate/spark-switch/internal/router"
 )
 
 const (
@@ -22,14 +23,27 @@ const (
 	testUpstreamAPIKey = "upstream-secret-key"
 )
 
-func newGatewayUpstream(t *testing.T, baseURL, apiKey string) *provider.Client {
+// newGatewayRouter 把指定的模型名全部路由到同一个真实 HTTP 上游客户端。
+func newGatewayRouter(t *testing.T, baseURL, apiKey string, models ...string) *router.Router {
 	t.Helper()
 
 	client, err := provider.NewClient(provider.Config{BaseURL: baseURL, APIKey: apiKey})
 	if err != nil {
 		t.Fatalf("创建测试上游客户端失败: %v", err)
 	}
-	return client
+
+	routes := make(map[string]string, len(models))
+	for _, model := range models {
+		routes[model] = "test-upstream"
+	}
+	r, err := router.New(
+		routes,
+		map[string]provider.ChatProvider{"test-upstream": client},
+	)
+	if err != nil {
+		t.Fatalf("创建测试模型路由器失败: %v", err)
+	}
+	return r
 }
 
 func newChatRequest(t *testing.T, body string) *http.Request {
@@ -39,6 +53,113 @@ func newChatRequest(t *testing.T, body string) *http.Request {
 	req.Header.Set("Authorization", "Bearer "+testClientAPIKey)
 	req.Header.Set("Content-Type", "application/json")
 	return req
+}
+
+// stubChatProvider 实现 provider.ChatProvider，用来在 handler 测试中观察
+// 某个模型最终被路由到了哪个上游，而不需要真的启动上游 HTTP 服务。
+type stubChatProvider struct {
+	responseBody string
+	calls        atomic.Int32
+
+	mu       sync.Mutex
+	lastBody []byte
+}
+
+func (p *stubChatProvider) ChatCompletions(_ context.Context, body []byte) (*http.Response, error) {
+	p.calls.Add(1)
+	p.mu.Lock()
+	p.lastBody = append([]byte(nil), body...)
+	p.mu.Unlock()
+
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(p.responseBody)),
+	}, nil
+}
+
+func (p *stubChatProvider) lastRequestBody() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return string(p.lastBody)
+}
+
+func TestChatCompletionsRoutesByModel(t *testing.T) {
+	providerA := &stubChatProvider{responseBody: `{"provider":"a"}`}
+	providerB := &stubChatProvider{responseBody: `{"provider":"b"}`}
+
+	modelRouter, err := router.New(
+		map[string]string{"model-a": "provider-a", "model-b": "provider-b"},
+		map[string]provider.ChatProvider{"provider-a": providerA, "provider-b": providerB},
+	)
+	if err != nil {
+		t.Fatalf("创建测试模型路由器失败: %v", err)
+	}
+
+	handler := NewHandler(discardLogger(), auth.New(testClientAPIKey), modelRouter)
+
+	steps := []struct {
+		model      string
+		wantBody   string
+		wantCallsA int32
+		wantCallsB int32
+		checkB     bool
+	}{
+		{model: "model-b", wantBody: `{"provider":"b"}`, wantCallsA: 0, wantCallsB: 1, checkB: true},
+		{model: "model-a", wantBody: `{"provider":"a"}`, wantCallsA: 1, wantCallsB: 1},
+	}
+
+	for _, step := range steps {
+		requestBody := `{"model":"` + step.model + `","messages":[]}`
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, newChatRequest(t, requestBody))
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("模型 %s 请求状态码 = %d，期望 200，响应体: %s", step.model, rec.Code, rec.Body.String())
+		}
+		if rec.Body.String() != step.wantBody {
+			t.Fatalf("模型 %s 响应体 = %q，期望 %q", step.model, rec.Body.String(), step.wantBody)
+		}
+		if got := providerA.calls.Load(); got != step.wantCallsA {
+			t.Fatalf("模型 %s 后 providerA 调用次数 = %d，期望 %d", step.model, got, step.wantCallsA)
+		}
+		if got := providerB.calls.Load(); got != step.wantCallsB {
+			t.Fatalf("模型 %s 后 providerB 调用次数 = %d，期望 %d", step.model, got, step.wantCallsB)
+		}
+		if step.checkB && providerB.lastRequestBody() != requestBody {
+			t.Fatalf("上游收到的请求体 = %q，期望原样转发 %q", providerB.lastRequestBody(), requestBody)
+		}
+	}
+}
+
+func TestChatCompletionsRejectsUnsupportedModel(t *testing.T) {
+	providerA := &stubChatProvider{responseBody: `{}`}
+
+	modelRouter, err := router.New(
+		map[string]string{"model-a": "provider-a"},
+		map[string]provider.ChatProvider{"provider-a": providerA},
+	)
+	if err != nil {
+		t.Fatalf("创建测试模型路由器失败: %v", err)
+	}
+
+	handler := NewHandler(discardLogger(), auth.New(testClientAPIKey), modelRouter)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, newChatRequest(t, `{"model":"model-x","messages":[]}`))
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("状态码 = %d，期望 400，响应体: %s", rec.Code, rec.Body.String())
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("响应体不是合法 JSON: %v", err)
+	}
+	if body["error"] != "unsupported model: model-x" {
+		t.Fatalf("error = %q，期望 unsupported model: model-x", body["error"])
+	}
+	if got := providerA.calls.Load(); got != 0 {
+		t.Fatalf("模型不支持时不应调用任何上游，实际调用 %d 次", got)
+	}
 }
 
 func TestChatCompletionsForwardsRequest(t *testing.T) {
@@ -75,7 +196,7 @@ func TestChatCompletionsForwardsRequest(t *testing.T) {
 	handler := NewHandler(
 		discardLogger(),
 		auth.New(testClientAPIKey),
-		newGatewayUpstream(t, upstream.URL, testUpstreamAPIKey),
+		newGatewayRouter(t, upstream.URL, testUpstreamAPIKey, "deepseek-flash"),
 	)
 
 	requestBody := `{"model":"deepseek-flash","messages":[{"role":"user","content":"hi"}],"stream":false}`
@@ -123,7 +244,7 @@ func TestChatCompletionsRejectsInvalidRequestBodies(t *testing.T) {
 	handler := NewHandler(
 		discardLogger(),
 		auth.New(testClientAPIKey),
-		newGatewayUpstream(t, "http://127.0.0.1:1", testUpstreamAPIKey),
+		newGatewayRouter(t, "http://127.0.0.1:1", testUpstreamAPIKey, "deepseek-flash"),
 	)
 
 	cases := []struct {
@@ -133,6 +254,9 @@ func TestChatCompletionsRejectsInvalidRequestBodies(t *testing.T) {
 	}{
 		{name: "空请求体", body: "", wantStatus: http.StatusBadRequest},
 		{name: "非法 JSON", body: `{"model":`, wantStatus: http.StatusBadRequest},
+		{name: "JSON 数组", body: `[]`, wantStatus: http.StatusBadRequest},
+		{name: "缺少 model", body: `{"messages":[]}`, wantStatus: http.StatusBadRequest},
+		{name: "model 类型错误", body: `{"model":123}`, wantStatus: http.StatusBadRequest},
 		{
 			name:       "超过请求体大小限制",
 			body:       strings.Repeat("a", maxChatRequestBodyBytes+1),
@@ -163,7 +287,7 @@ func TestChatCompletionsRequiresAPIKey(t *testing.T) {
 	handler := NewHandler(
 		discardLogger(),
 		auth.New(testClientAPIKey),
-		newGatewayUpstream(t, upstream.URL, testUpstreamAPIKey),
+		newGatewayRouter(t, upstream.URL, testUpstreamAPIKey, "deepseek-flash"),
 	)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek-flash"}`))
@@ -182,7 +306,7 @@ func TestChatCompletionsUpstreamNotConfigured(t *testing.T) {
 	handler := NewHandler(
 		discardLogger(),
 		auth.New(testClientAPIKey),
-		newGatewayUpstream(t, "https://api.deepseek.com", ""),
+		newGatewayRouter(t, "https://api.deepseek.com", "", "deepseek-flash"),
 	)
 
 	rec := httptest.NewRecorder()
@@ -209,7 +333,7 @@ func TestChatCompletionsUpstreamUnavailable(t *testing.T) {
 	handler := NewHandler(
 		discardLogger(),
 		auth.New(testClientAPIKey),
-		newGatewayUpstream(t, upstreamURL, testUpstreamAPIKey),
+		newGatewayRouter(t, upstreamURL, testUpstreamAPIKey, "deepseek-flash"),
 	)
 
 	rec := httptest.NewRecorder()
@@ -238,7 +362,7 @@ func TestChatCompletionsMapsUpstreamAuthFailure(t *testing.T) {
 	handler := NewHandler(
 		discardLogger(),
 		auth.New(testClientAPIKey),
-		newGatewayUpstream(t, upstream.URL, testUpstreamAPIKey),
+		newGatewayRouter(t, upstream.URL, testUpstreamAPIKey, "deepseek-flash"),
 	)
 
 	rec := httptest.NewRecorder()
@@ -273,7 +397,7 @@ func TestChatCompletionsPassesThroughUpstreamError(t *testing.T) {
 	handler := NewHandler(
 		discardLogger(),
 		auth.New(testClientAPIKey),
-		newGatewayUpstream(t, upstream.URL, testUpstreamAPIKey),
+		newGatewayRouter(t, upstream.URL, testUpstreamAPIKey, "deepseek-flash"),
 	)
 
 	rec := httptest.NewRecorder()
@@ -326,7 +450,7 @@ func TestChatCompletionsStreamsIncrementally(t *testing.T) {
 	gateway := httptest.NewServer(NewHandler(
 		discardLogger(),
 		auth.New(testClientAPIKey),
-		newGatewayUpstream(t, upstream.URL, testUpstreamAPIKey),
+		newGatewayRouter(t, upstream.URL, testUpstreamAPIKey, "deepseek-flash"),
 	))
 
 	defer func() {
@@ -444,7 +568,7 @@ func TestChatCompletionsCancelsUpstreamOnClientDisconnect(t *testing.T) {
 	gateway := httptest.NewServer(NewHandler(
 		discardLogger(),
 		auth.New(testClientAPIKey),
-		newGatewayUpstream(t, upstream.URL, testUpstreamAPIKey),
+		newGatewayRouter(t, upstream.URL, testUpstreamAPIKey, "deepseek-flash"),
 	))
 
 	defer func() {

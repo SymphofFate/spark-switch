@@ -2,7 +2,7 @@
 
 一个用 Go 从零实现的 AI 中转站（AI API 网关）。目标是把多个上游模型服务的请求统一成一套 API，并逐步支持渠道路由、计费、限流与可观测性。
 
-当前进度：**M1 单上游聊天代理**。已完成 M0 工程骨架（配置、日志、健康检查、优雅退出、API Key 鉴权），并接入 DeepSeek 的 OpenAI 兼容接口，实现 `POST /v1/chat/completions` 的非流式转发与 SSE 流式转发。
+当前进度：**M1 单上游聊天代理 + 模型路由抽象**。已完成 M0 工程骨架（配置、日志、健康检查、优雅退出、API Key 鉴权），接入 DeepSeek 的 OpenAI 兼容接口，实现 `POST /v1/chat/completions` 的非流式转发与 SSE 流式转发；上游服务已抽象为 `provider.ChatProvider` 接口，客户端通过请求体中的 `model` 字段选择已注册的上游实现。
 
 ## 目录结构
 
@@ -15,8 +15,9 @@
 │   ├── auth/                # API Key 校验（当前为配置中的固定 Key）
 │   ├── config/              # 环境变量与 .env 配置的读取与校验
 │   ├── logging/             # 结构化日志（log/slog）的创建
-│   ├── server/              # 路由、鉴权中间件、聊天代理 handler、HTTP 超时、优雅关闭
-│   ├── provider/            # DeepSeek/OpenAI 兼容上游客户端
+│   ├── server/              # HTTP 路由、鉴权中间件、聊天代理 handler、超时、优雅关闭
+│   ├── router/              # 模型名 -> 上游实现的路由表
+│   ├── provider/            # ChatProvider 接口与 DeepSeek/OpenAI 兼容实现
 │   └── store/               # （M3）数据持久化
 ├── .env.example             # 本地配置模板（可提交）
 ├── go.mod
@@ -28,7 +29,7 @@
 
 - `cmd/` 下每个子目录是一个可执行程序，只做“组装和启动”；以后如果加管理命令，可以再建 `cmd/spark-admin`。
 - `internal/` 是 Go 的特殊目录：它下面的包只能被本项目导入，避免外部代码依赖内部实现。
-- 依赖方向是：`cmd` → `server` → `auth` / `provider` / `store`，业务包不反过来依赖 HTTP 层。
+- 依赖方向是：`cmd` → `server` → `router` → `provider`，`server` 同时使用 `auth`；业务包不反过来依赖 HTTP 层。
 
 ## 环境要求
 
@@ -72,6 +73,7 @@ curl.exe -H "Authorization: Bearer h0B1AXN34yUmK4xr" http://localhost:8080/v1/pi
 | `SPARK_API_KEY` | 空（`/v1` 请求全部 401） | 调用业务 API 的访问 Key；当前开发阶段固定值见下方“API 鉴权” |
 | `SPARK_UPSTREAM_BASE_URL` | `https://api.deepseek.com` | 上游 OpenAI 兼容接口 BaseURL |
 | `SPARK_UPSTREAM_API_KEY` | 空（聊天代理返回 503） | 上游 DeepSeek API Key，不要提交到仓库 |
+| `SPARK_MODEL_ROUTES` | `deepseek-flash=deepseek,deepseek-v4-pro=deepseek` | 客户端 `model` 到上游实现名称的路由表，多个用逗号分隔 |
 | `SPARK_SHUTDOWN_TIMEOUT` | `10s` | 优雅关闭最长等待时间 |
 
 ### 本地开发：使用 `.env`
@@ -191,12 +193,45 @@ curl.exe -i -H "Authorization: Bearer h0B1AXN34yUmK4xr" http://localhost:8080/v1
 ```dotenv
 SPARK_UPSTREAM_BASE_URL=https://api.deepseek.com
 SPARK_UPSTREAM_API_KEY=sk-你的DeepSeekAPIKey
+SPARK_MODEL_ROUTES=deepseek-flash=deepseek,deepseek-v4-pro=deepseek
 ```
 
 - DeepSeek API Key 在 [DeepSeek 开放平台](https://platform.deepseek.com/api_keys) 申请；
 - `.env.example` 中的 `SPARK_UPSTREAM_API_KEY` 故意留空，避免把真实 Key 提交到仓库；
 - 不配置该 Key 时服务仍可启动，但 `POST /v1/chat/completions` 会返回 503；
-- 模型名由调用方在请求体里传入，例如当前官方文档中的 `deepseek-flash`、`deepseek-v4-pro`（以官方文档为准）；当前阶段不做模型白名单或模型映射。
+- 调用方必须在请求体中传递 `model`，例如当前官方文档中的 `deepseek-flash`、`deepseek-v4-pro`（以官方文档为准）。网关根据该字段选择上游；模型名必须出现在 `SPARK_MODEL_ROUTES` 中。
+
+### 模型路由与扩展其他上游
+
+`SPARK_MODEL_ROUTES` 用逗号分隔的多条 `model=provider` 组成，表示“客户端请求的模型名 → 已注册的上游实现名称”。当前只注册了一个名为 `deepseek` 的上游实现；客户端请求 `deepseek-flash` 或 `deepseek-v4-pro` 时，网关都会把它路由到这个 DeepSeek 客户端，并把请求体原样发给上游。
+
+```dotenv
+# 格式：客户端模型名=上游实现名称,客户端模型名=上游实现名称
+SPARK_MODEL_ROUTES=deepseek-flash=deepseek,deepseek-v4-pro=deepseek
+```
+
+路由行为：
+
+- 请求体必须包含非空的 `model`；缺少时返回 400 `model is required`；
+- `model` 没有配置路由时返回 400 `unsupported model: <model>`，不会向任何上游发请求；
+- 启动时会校验路由表：如果引用了未注册的上游名称，服务直接启动失败（fail fast）；
+- 当前路由不会改写请求里的模型名，也不会做“对外别名 → 上游模型名”的映射；模型名原样传给上游。
+
+上游服务的统一接口定义在 [internal/provider/provider.go](internal/provider/provider.go)：
+
+```go
+type ChatProvider interface {
+    ChatCompletions(ctx context.Context, body []byte) (*http.Response, error)
+}
+```
+
+DeepSeek 的 `provider.Client` 实现了这个接口，聊天 handler 只依赖 `router.Router` 返回的 `provider.ChatProvider`，不依赖具体的 DeepSeek 类型。后续接入其他模型时：
+
+1. 实现 `provider.ChatProvider`；如果是 OpenAI 兼容服务，可以复用 `provider.Client` 的协议实现，只换 BaseURL 与 API Key；如果是 Anthropic/Gemini 等非 OpenAI 协议，在实现内部完成请求/响应的转换；
+2. 在 `cmd/spark-switch/main.go` 的 `providers` 注册表里为它注册一个新名称，例如 `"openai": openaiClient`；
+3. 在 `SPARK_MODEL_ROUTES` 中把对应模型指向这个名称，例如 `gpt-4o=openai`。
+
+后续接入数据库后，可以把上游列表和模型路由从数据库加载；`router.Router` 与聊天 handler 的接口保持不变。当前只有一个 DeepSeek 上游实例，模型列表由路由表决定。
 
 ### 非流式调用示例
 
@@ -224,7 +259,8 @@ $body | curl.exe -N -sS -X POST http://localhost:8080/v1/chat/completions `
 
 ### 当前实现的行为与边界
 
-- **请求**：读取完整 JSON 请求体（上限 10 MiB），空请求或非法 JSON 返回 400；模型、messages、stream、thinking 等字段原样透传给 DeepSeek，由上游校验。
+- **请求**：读取完整 JSON 请求体（上限 10 MiB），空请求、非法 JSON 或缺少 `model` 返回 400；按 `model` 选择上游后，messages、stream、thinking 等字段原样透传给上游，由上游校验。
+- **模型路由**：请求体中的 `model` 必须出现在 `SPARK_MODEL_ROUTES` 中；网关按该表把模型路由到已注册的上游实现，未配置的模型返回 400，不会请求任何上游。
 - **鉴权**：调用方必须携带自己的 `Authorization: Bearer <SPARK_API_KEY>`；转发到上游时会替换为 `Authorization: Bearer <SPARK_UPSTREAM_API_KEY>`，客户端的 Authorization 不会被转发。
 - **响应头**：过滤 `Connection`、`Transfer-Encoding` 等逐跳头和 `Content-Length`，其余上游响应头（如 `Content-Type`、`Retry-After`）透传。
 - **错误映射**：
@@ -234,9 +270,9 @@ $body | curl.exe -N -sS -X POST http://localhost:8080/v1/chat/completions `
   - 上游其他状态（如 400、429、5xx）：状态码和响应体原样透传。
 - **超时与取消**：上游 HTTP Client 不设置会掐断 SSE 的总超时，只设置拨号、TLS、响应头超时；调用方的 `context` 会传递到上游请求，客户端断开时上游请求随之取消。
 - **日志**：不记录请求体（可能包含用户提示词），也不记录上游 API Key；只记录请求方法、路径、状态码等元信息。
-- **尚未实现**：多上游渠道、重试/故障转移、模型映射、用户与计费、请求日志持久化；这些在后续 M2/M3 中实现。
+- **尚未实现**：模型别名/上游模型名改写、多上游渠道与权重优先级、重试/故障转移、用户与计费、请求日志持久化；这些在后续 M2/M3 中实现。
 
-实现位置：上游 HTTP 客户端在 `internal/provider/client.go`，聊天代理 handler 在 `internal/server/chat.go`，鉴权在 `internal/server/auth.go`，路由注册在 `internal/server/server.go`。
+实现位置：上游接口在 `internal/provider/provider.go`，DeepSeek 客户端在 `internal/provider/client.go`，模型路由在 `internal/router/router.go`，聊天代理 handler 在 `internal/server/chat.go`，鉴权在 `internal/server/auth.go`，HTTP 路由注册在 `internal/server/server.go`。
 
 ## 构建与测试
 
@@ -254,7 +290,8 @@ go test -race ./...   # 需要 C 编译器（mingw-w64），没有时可先跳�
 - **配置分层**：`.env` 只负责补充环境变量，类型解析和校验集中在 `config.Load()`。
 - **context 控制生命周期**：`signal.NotifyContext` 把退出信号变成 `ctx.Done()`；优雅关闭使用新的 `context.WithTimeout`。
 - **goroutine + channel**：`server.Run` 把阻塞的 `ListenAndServe` 放进 goroutine，用 channel 传回错误。
-- **依赖从外部传入**：`New(cfg, logger, authenticator, upstream)` 手工装配依赖，明确、可测试，暂时不需要 DI 框架。
+- **依赖从外部传入**：`New(cfg, logger, authenticator, modelRouter)` 手工装配依赖，明确、可测试，暂时不需要 DI 框架。
+- **面向接口**：`provider.ChatProvider` 定义上游能力，DeepSeek 客户端实现它；新增上游只需实现接口并注册到路由器，聊天 handler 不用改。
 - **多目标日志**：用 `io.MultiWriter` 同时写控制台和文件；用 `slog.Handler` 切换输出格式，日志调用处不用改。
 - **中间件是函数**：`accessLog(logger)(mux)`、`requireAPIKey(authenticator)(apiMux)` 都返回一个新的 `http.Handler`，不依赖第三方框架。
 - **流式转发**：用 `http.NewResponseController` 找到底层 Flush 能力，SSE 每读一块就写出并 Flush；包装 `ResponseWriter` 的中间件通过 `Unwrap` 保留该能力。
@@ -262,8 +299,8 @@ go test -race ./...   # 需要 C 编译器（mingw-w64），没有时可先跳�
 
 ## 下一步（M2）
 
-1. 支持多个上游渠道（如 DeepSeek 多 Key / 多个 OpenAI 兼容服务）；
-2. 模型映射与路由（对外模型名 → 上游模型）；
+1. 支持多个上游渠道（如 DeepSeek 多 Key / 多个 OpenAI 兼容服务），增加权重与优先级；
+2. 模型别名映射（对外模型名 → 上游真实模型名）；
 3. 在尚未向客户端写出任何字节之前做有限重试与失败转移；
 4. 记录请求日志、token 用量与费用，不记录提示词正文；
 5. 增加 request ID 与更完整的可观测性指标。

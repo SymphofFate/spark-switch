@@ -17,6 +17,7 @@ import (
 	"github.com/SymphofFate/spark-switch/internal/config"
 	"github.com/SymphofFate/spark-switch/internal/logging"
 	"github.com/SymphofFate/spark-switch/internal/provider"
+	"github.com/SymphofFate/spark-switch/internal/router"
 	"github.com/SymphofFate/spark-switch/internal/server"
 )
 
@@ -100,6 +101,22 @@ func run() error {
 		logger.Warn("未配置 SPARK_UPSTREAM_API_KEY，/v1/chat/completions 将返回 503")
 	}
 
+	// 3.3 解析“请求模型名 -> 上游名称”的路由表，并把已注册的上游实现交给 Router。
+	//
+	// 当前只有一个上游实现 deepseek；以后接入其他模型服务时，在这里注册新的
+	// provider.ChatProvider 实现即可，路由表中的模型名可以通过环境变量配置。
+	routeTable, err := router.ParseModelRoutes(cfg.ModelRoutes)
+	if err != nil {
+		return fmt.Errorf("解析 %s: %w", config.EnvModelRoutes, err)
+	}
+	providers := map[string]provider.ChatProvider{
+		"deepseek": upstreamClient,
+	}
+	modelRouter, err := router.New(routeTable, providers)
+	if err != nil {
+		return fmt.Errorf("初始化模型路由: %w", err)
+	}
+
 	logger.Info("配置加载完成",
 		"addr", cfg.HTTPAddr,
 		"log_level", cfg.LogLevel.String(),
@@ -108,6 +125,7 @@ func run() error {
 		"api_auth_enabled", authenticator.HasKeys(), // 只记录是否启用，绝不记录 Key 本身
 		"upstream_base_url", cfg.UpstreamBaseURL,
 		"upstream_configured", cfg.UpstreamAPIKey != "",
+		"models", modelRouter.Models(),
 	)
 
 	// 4. 把系统信号转换成 context 的取消信号。
@@ -120,7 +138,7 @@ func run() error {
 	defer stop() // 程序退出时释放信号监听资源
 
 	// 5. 组装并启动 HTTP 服务。New 只做组装，Run 才真正监听端口。
-	srv := server.New(cfg, logger, authenticator, upstreamClient)
+	srv := server.New(cfg, logger, authenticator, modelRouter)
 	logger.Info("HTTP 服务启动", "addr", cfg.HTTPAddr)
 	if err := srv.Run(ctx); err != nil {
 		// 先通过配置好的 logger 记录一次，保证错误也会进入日志文件；

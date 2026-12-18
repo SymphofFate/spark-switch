@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/SymphofFate/spark-switch/internal/provider"
+	"github.com/SymphofFate/spark-switch/internal/router"
 )
 
 // maxChatRequestBodyBytes 限制单次聊天请求体的大小（10 MiB）。
@@ -36,14 +36,17 @@ var hopByHopHeaders = map[string]struct{}{
 	"Upgrade":             {},
 }
 
-// handleChatCompletions 返回把聊天请求透明转发给上游的 handler。
+// handleChatCompletions 返回处理聊天请求的 handler。
 //
 // 当前行为：
-//   - 接收 JSON 请求体，校验后原样转发给上游的 /chat/completions；
-//   - 模型名、messages、stream、thinking 等字段都透传，由上游校验；
+//   - 接收 JSON 请求体，读取其中的 model 字段，并交给 Router 选择对应的上游实现；
+//   - 请求体原样转发给上游的 /chat/completions，模型名、messages、stream、thinking
+//     等字段都透传，由上游校验；
 //   - 上游的流式响应（text/event-stream）逐块读取并 Flush 给调用方；
 //   - 调用方的 context 会传递给上游，客户端断开时上游请求随之取消。
-func handleChatCompletions(upstream *provider.Client, logger *slog.Logger) http.HandlerFunc {
+//
+// handler 只依赖 Router 抽象的“按模型查找上游”，不关心上游具体是 DeepSeek 还是其他服务。
+func handleChatCompletions(modelRouter *router.Router, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// 1. 读取请求体并限制大小。
 		// MaxBytesReader 在读取超过上限时返回 *http.MaxBytesError，需要单独映射成 413。
@@ -58,13 +61,36 @@ func handleChatCompletions(upstream *provider.Client, logger *slog.Logger) http.
 			writeJSONError(w, http.StatusBadRequest, "failed to read request body")
 			return
 		}
-		if len(bytes.TrimSpace(body)) == 0 || !json.Valid(body) {
-			writeJSONError(w, http.StatusBadRequest, "request body must be valid JSON")
+
+		// 2. 解析请求体里的 model 字段。
+		//    调用方必须明确传递模型名，网关据此选择上游；不支持的模型直接返回 400，
+		//    不会向任何上游发出请求。当前不做模型别名/上游模型名改写。
+		var requestMeta struct {
+			Model string `json:"model"`
+		}
+		if err := json.Unmarshal(body, &requestMeta); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "request body must be a JSON object")
+			return
+		}
+		if strings.TrimSpace(requestMeta.Model) == "" {
+			writeJSONError(w, http.StatusBadRequest, "model is required")
 			return
 		}
 
-		// 2. 调用上游。r.Context() 表示调用方的请求生命周期：
-		//    客户端断开连接时它会被取消，provider 会把这个 context 传给上游请求。
+		upstream, err := modelRouter.Resolve(requestMeta.Model)
+		if err != nil {
+			if errors.Is(err, router.ErrModelNotFound) {
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("unsupported model: %s", requestMeta.Model))
+				return
+			}
+			// Resolve 目前只会返回 ErrModelNotFound，这里针对其他潜在错误做防御性处理。
+			logger.Error("解析模型路由失败", "error", err, "model", requestMeta.Model)
+			writeJSONError(w, http.StatusInternalServerError, "failed to resolve model")
+			return
+		}
+
+		// 3. 调用上游。r.Context() 表示调用方的请求生命周期：
+		//    客户端断开连接时它会被取消，上游实现会把这个 context 传给上游请求。
 		resp, err := upstream.ChatCompletions(r.Context(), body)
 		if err != nil {
 			// 客户端已经取消/断开，响应无人接收，直接返回即可。
@@ -88,7 +114,7 @@ func handleChatCompletions(upstream *provider.Client, logger *slog.Logger) http.
 		}
 		defer resp.Body.Close()
 
-		// 3. 上游返回 401/403 说明网关配置的上游 Key 无效/无权限。
+		// 4. 上游返回 401/403 说明网关配置的上游 Key 无效/无权限。
 		//    不能把 401 原样返回给调用方，否则对方会误以为自己的 API Key 被拒绝。
 		//    具体细节只写进日志，不把上游响应体透传给调用方。
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
@@ -100,11 +126,11 @@ func handleChatCompletions(upstream *provider.Client, logger *slog.Logger) http.
 			return
 		}
 
-		// 4. 透传上游状态码和响应头（过滤逐跳头与 Content-Length）。
+		// 5. 透传上游状态码和响应头（过滤逐跳头与 Content-Length）。
 		copyResponseHeaders(w.Header(), resp.Header)
 		w.WriteHeader(resp.StatusCode)
 
-		// 5. 透传响应体。SSE 每读到一块就 Flush；普通 JSON 则按普通方式写出。
+		// 6. 透传响应体。SSE 每读到一块就 Flush；普通 JSON 则按普通方式写出。
 		streaming := strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 		if err := proxyResponseBody(w, resp.Body, streaming); err != nil {
 			// 状态码和部分响应体可能已经写出，此时不能再改状态码，只能记录日志。

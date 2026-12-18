@@ -15,7 +15,7 @@ import (
 
 	"github.com/SymphofFate/spark-switch/internal/auth"
 	"github.com/SymphofFate/spark-switch/internal/config"
-	"github.com/SymphofFate/spark-switch/internal/provider"
+	"github.com/SymphofFate/spark-switch/internal/router"
 )
 
 // Server 封装 http.Server，以及优雅关闭需要用到的配置。
@@ -29,11 +29,11 @@ type Server struct {
 //
 // 注意：New 只“组装”，不“启动”。真正监听端口的是 Run。
 // 这样测试可以只测 handler，而不会占用真实端口。
-func New(cfg config.Config, logger *slog.Logger, authenticator *auth.Authenticator, upstream *provider.Client) *Server {
+func New(cfg config.Config, logger *slog.Logger, authenticator *auth.Authenticator, modelRouter *router.Router) *Server {
 	return &Server{
 		httpServer: &http.Server{
 			Addr:    cfg.HTTPAddr,
-			Handler: NewHandler(logger, authenticator, upstream),
+			Handler: NewHandler(logger, authenticator, modelRouter),
 
 			// ReadHeaderTimeout：限制客户端把“请求头”发完的时间，
 			// 用来防御慢速请求攻击（Slowloris）。这是 net/http 官方建议必须设置的。
@@ -56,8 +56,8 @@ func New(cfg config.Config, logger *slog.Logger, authenticator *auth.Authenticat
 //
 // 单独暴露出来，测试可以直接用 httptest 调用它，不需要真的监听端口。
 // authenticator 会被注入到 /v1/ 业务路由组的鉴权中间件中，
-// upstream 会被注入到聊天代理 handler 中。
-func NewHandler(logger *slog.Logger, authenticator *auth.Authenticator, upstream *provider.Client) http.Handler {
+// modelRouter 会被注入到聊天代理 handler 中，由模型名称选择上游实现。
+func NewHandler(logger *slog.Logger, authenticator *auth.Authenticator, modelRouter *router.Router) http.Handler {
 	mux := http.NewServeMux()
 
 	// Go 1.22 起，ServeMux 支持“方法 + 路径”模式：
@@ -69,7 +69,7 @@ func NewHandler(logger *slog.Logger, authenticator *auth.Authenticator, upstream
 	// 新增的接口只要注册到 apiMux 上，就自动受保护。
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("GET /v1/ping", handlePing)
-	apiMux.HandleFunc("POST /v1/chat/completions", handleChatCompletions(upstream, logger))
+	apiMux.HandleFunc("POST /v1/chat/completions", handleChatCompletions(modelRouter, logger))
 	mux.Handle("/v1/", requireAPIKey(authenticator)(apiMux))
 
 	// 中间件从外到内包裹 mux：

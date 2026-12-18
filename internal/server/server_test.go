@@ -14,6 +14,7 @@ import (
 	"github.com/SymphofFate/spark-switch/internal/auth"
 	"github.com/SymphofFate/spark-switch/internal/config"
 	"github.com/SymphofFate/spark-switch/internal/provider"
+	"github.com/SymphofFate/spark-switch/internal/router"
 )
 
 // discardLogger 创建一个把日志丢掉的 logger，避免测试输出被日志刷屏。
@@ -22,9 +23,9 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-// newTestUpstream 创建一个构造合法但不会被真正请求的上游客户端。
+// newTestRouter 创建一个构造合法但不会被真正请求的模型路由器。
 // 健康检查、鉴权、优雅退出测试不需要访问上游，用它来满足 handler 的依赖。
-func newTestUpstream(t *testing.T) *provider.Client {
+func newTestRouter(t *testing.T) *router.Router {
 	t.Helper()
 
 	client, err := provider.NewClient(provider.Config{
@@ -34,12 +35,20 @@ func newTestUpstream(t *testing.T) *provider.Client {
 	if err != nil {
 		t.Fatalf("创建测试上游客户端失败: %v", err)
 	}
-	return client
+
+	r, err := router.New(
+		map[string]string{"test-model": "test-upstream"},
+		map[string]provider.ChatProvider{"test-upstream": client},
+	)
+	if err != nil {
+		t.Fatalf("创建测试模型路由器失败: %v", err)
+	}
+	return r
 }
 
 func TestHealthz(t *testing.T) {
 	// 健康检查不需要 API Key；这里仍然注入一个可用鉴权器，验证 /healthz 不受鉴权中间件影响。
-	handler := NewHandler(discardLogger(), auth.New("test-key"), newTestUpstream(t))
+	handler := NewHandler(discardLogger(), auth.New("test-key"), newTestRouter(t))
 
 	// httptest.NewRequest + httptest.NewRecorder 是测试 handler 的标准组合：
 	// 构造请求、记录响应，全程不占用真实端口。
@@ -65,7 +74,7 @@ func TestHealthz(t *testing.T) {
 }
 
 func TestHealthzMethodNotAllowed(t *testing.T) {
-	handler := NewHandler(discardLogger(), auth.New("test-key"), newTestUpstream(t))
+	handler := NewHandler(discardLogger(), auth.New("test-key"), newTestRouter(t))
 
 	req := httptest.NewRequest(http.MethodPost, "/healthz", nil)
 	rec := httptest.NewRecorder()
@@ -95,7 +104,7 @@ func TestRunStopsOnContextCancel(t *testing.T) {
 	srv := New(config.Config{
 		HTTPAddr:        addr,
 		ShutdownTimeout: 2 * time.Second,
-	}, discardLogger(), auth.New("test-key"), newTestUpstream(t))
+	}, discardLogger(), auth.New("test-key"), newTestRouter(t))
 
 	// Run 是阻塞调用，放到 goroutine 里运行，用 channel 接收它的返回值。
 	ctx, cancel := context.WithCancel(context.Background())
