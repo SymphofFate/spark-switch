@@ -98,6 +98,7 @@ func TestLoadDotEnvFeedsConfig(t *testing.T) {
 	unsetEnv(t, EnvLogLevel)
 	unsetEnv(t, EnvLogFile)
 	unsetEnv(t, EnvAPIKey)
+	unsetEnv(t, EnvAdminAPIKey)
 	unsetEnv(t, EnvMySQLDSN)
 	unsetEnv(t, EnvShutdownTimeout)
 
@@ -106,6 +107,7 @@ func TestLoadDotEnvFeedsConfig(t *testing.T) {
 			"SPARK_LOG_LEVEL=debug\n"+
 			"SPARK_LOG_FILE=logs/test.log\n"+
 			"SPARK_API_KEY=AbCdEf1234567890\n"+
+			"SPARK_ADMIN_API_KEY=AdminKey12345678\n"+
 			"SPARK_MYSQL_DSN=user:pass@tcp(127.0.0.1:3306)/switch\n"+
 			"SPARK_SHUTDOWN_TIMEOUT=2s\n",
 	)
@@ -128,6 +130,7 @@ func TestLoadDotEnvFeedsConfig(t *testing.T) {
 		LogLevel:        slog.LevelDebug,
 		LogFile:         "logs/test.log",
 		APIKey:          "AbCdEf1234567890",
+		AdminAPIKey:     "AdminKey12345678",
 		MySQLDSN:        "user:pass@tcp(127.0.0.1:3306)/switch",
 		ShutdownTimeout: 2 * time.Second,
 	}

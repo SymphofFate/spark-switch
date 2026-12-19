@@ -43,28 +43,40 @@ type Client struct {
 	httpClient *http.Client
 }
 
-// NewClient 创建上游客户端并校验 BaseURL。
-// APIKey 允许为空：此时客户端仍可创建，但 ChatCompletions 会返回 ErrNotConfigured，
-// 便于服务在没有配置上游时依然能启动健康检查，同时对代理请求明确返回 503。
-func NewClient(cfg Config) (*Client, error) {
-	baseURL := strings.TrimSpace(cfg.BaseURL)
+// NormalizeBaseURL 校验并规范化上游 BaseURL：去掉首尾空白和末尾的 /。
+// 规则：不能为空，必须是 http 或 https，并且必须包含主机名。
+// 管理接口在写数据库前也会调用它，保证存入数据库的 BaseURL 合法且格式一致。
+func NormalizeBaseURL(raw string) (string, error) {
+	baseURL := strings.TrimSpace(raw)
 	if baseURL == "" {
-		return nil, errors.New("上游 BaseURL 不能为空")
+		return "", errors.New("上游 BaseURL 不能为空")
 	}
 
 	u, err := url.Parse(baseURL)
 	if err != nil {
-		return nil, fmt.Errorf("解析上游 BaseURL: %w", err)
+		return "", fmt.Errorf("解析上游 BaseURL: %w", err)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, fmt.Errorf("上游 BaseURL 必须使用 http 或 https，当前为 %q", baseURL)
+		return "", fmt.Errorf("上游 BaseURL 必须使用 http 或 https，当前为 %q", baseURL)
 	}
 	if u.Host == "" {
-		return nil, fmt.Errorf("上游 BaseURL 缺少主机名: %q", baseURL)
+		return "", fmt.Errorf("上游 BaseURL 缺少主机名: %q", baseURL)
+	}
+
+	return strings.TrimRight(baseURL, "/"), nil
+}
+
+// NewClient 创建上游客户端并校验 BaseURL。
+// APIKey 允许为空：此时客户端仍可创建，但 ChatCompletions 会返回 ErrNotConfigured，
+// 便于服务在没有配置上游时依然能启动健康检查，同时对代理请求明确返回 503。
+func NewClient(cfg Config) (*Client, error) {
+	baseURL, err := NormalizeBaseURL(cfg.BaseURL)
+	if err != nil {
+		return nil, err
 	}
 
 	return &Client{
-		baseURL:    strings.TrimRight(baseURL, "/"),
+		baseURL:    baseURL,
 		apiKey:     strings.TrimSpace(cfg.APIKey),
 		httpClient: newHTTPClient(),
 	}, nil

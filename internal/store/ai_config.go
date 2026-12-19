@@ -16,12 +16,15 @@ type AIUpstream struct {
 	Protocol string
 	BaseURL  string
 	APIKey   string
+	Enabled  bool
 }
 
 // AIModel 是从数据库加载的一条模型路由。
 type AIModel struct {
+	ID         uint64
 	ModelCode  string
 	UpstreamID uint64
+	Enabled    bool
 }
 
 // AIConfig 是启动时从 MySQL 加载的 AI 配置快照。
@@ -42,7 +45,7 @@ func (s *MySQLStore) LoadAIConfig(ctx context.Context) (AIConfig, error) {
 	var config AIConfig
 
 	upstreamRows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, protocol, base_url, api_key
+		SELECT id, name, protocol, base_url, api_key, enabled
 		FROM upstreams
 		WHERE enabled = 1
 		ORDER BY id
@@ -54,15 +57,18 @@ func (s *MySQLStore) LoadAIConfig(ctx context.Context) (AIConfig, error) {
 
 	for upstreamRows.Next() {
 		var upstream AIUpstream
+		var enabled int
 		if err := upstreamRows.Scan(
 			&upstream.ID,
 			&upstream.Name,
 			&upstream.Protocol,
 			&upstream.BaseURL,
 			&upstream.APIKey,
+			&enabled,
 		); err != nil {
 			return AIConfig{}, fmt.Errorf("读取 upstreams: %w", err)
 		}
+		upstream.Enabled = enabled != 0
 		config.Upstreams = append(config.Upstreams, upstream)
 	}
 	if err := upstreamRows.Err(); err != nil {
@@ -70,7 +76,7 @@ func (s *MySQLStore) LoadAIConfig(ctx context.Context) (AIConfig, error) {
 	}
 
 	modelRows, err := s.db.QueryContext(ctx, `
-		SELECT model_code, upstream_id
+		SELECT id, model_code, upstream_id, enabled
 		FROM ai_models
 		WHERE enabled = 1
 		ORDER BY id
@@ -82,9 +88,11 @@ func (s *MySQLStore) LoadAIConfig(ctx context.Context) (AIConfig, error) {
 
 	for modelRows.Next() {
 		var model AIModel
-		if err := modelRows.Scan(&model.ModelCode, &model.UpstreamID); err != nil {
+		var enabled int
+		if err := modelRows.Scan(&model.ID, &model.ModelCode, &model.UpstreamID, &enabled); err != nil {
 			return AIConfig{}, fmt.Errorf("读取 ai_models: %w", err)
 		}
+		model.Enabled = enabled != 0
 		config.Models = append(config.Models, model)
 	}
 	if err := modelRows.Err(); err != nil {

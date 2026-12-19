@@ -2,7 +2,7 @@
 
 一个用 Go 从零实现的 AI 中转站（AI API 网关）。目标是把多个上游模型服务的请求统一成一套 API，并逐步支持渠道路由、计费、限流与可观测性。
 
-当前进度：**MySQL 配置驱动的聊天代理 + 请求级观测**。已完成 M0 工程骨架（配置、日志、健康检查、优雅退出、API Key 鉴权），接入 DeepSeek 的 OpenAI 兼容接口，实现 `POST /v1/chat/completions` 的非流式转发与 SSE 流式转发；上游 AI 服务（`base_url`、`api_key`、`protocol`）和模型路由统一保存在本地 MySQL 的 `switch` 数据库，启动时从数据库加载；请求日志与 token 用量写入数据库，日志表已预留 `user_id` 和 `model_code` 字段。
+当前进度：**MySQL 配置驱动的聊天代理 + 管理接口 + 请求级观测**。已完成 M0 工程骨架（配置、日志、健康检查、优雅退出、API Key 鉴权），接入 DeepSeek 的 OpenAI 兼容接口，实现 `POST /v1/chat/completions` 的非流式转发与 SSE 流式转发；上游 AI 服务（`base_url`、`api_key`、`protocol`）和模型路由统一保存在本地 MySQL 的 `switch` 数据库，可通过独立的 `/admin/...` 管理接口增删改查并在运行时热加载，无需重启；请求日志与 token 用量写入数据库，日志表已预留 `user_id` 和 `model_code` 字段。
 
 ## 目录结构
 
@@ -15,8 +15,9 @@
 │   ├── auth/                # API Key 校验（当前为配置中的固定 Key）
 │   ├── config/              # 环境变量与 .env 配置的读取与校验
 │   ├── logging/             # 结构化日志（log/slog）的创建
-│   ├── server/              # HTTP 路由、鉴权中间件、聊天代理 handler、超时、优雅关闭
-│   ├── router/              # 模型名 -> 上游实现的路由表
+│   ├── server/              # HTTP 路由、鉴权中间件、聊天代理与管理接口 handler
+│   ├── aiconfig/            # 从数据库构建 provider 与 Router，并支持运行时热重载
+│   ├── router/              # 可热替换的“模型名 -> 上游实现”路由表
 │   ├── provider/            # ChatProvider 接口与 DeepSeek/OpenAI 兼容实现
 │   ├── usage/               # 从上游 JSON/SSE 响应中提取 token 用量
 │   └── store/               # MySQL 存储（AI 配置、请求日志/用量、内嵌迁移）
@@ -30,7 +31,7 @@
 
 - `cmd/` 下每个子目录是一个可执行程序，只做“组装和启动”；以后如果加管理命令，可以再建 `cmd/spark-admin`。
 - `internal/` 是 Go 的特殊目录：它下面的包只能被本项目导入，避免外部代码依赖内部实现。
-- 依赖方向是：`cmd` → `server` → `router` → `provider`，`server` 同时使用 `auth`；业务包不反过来依赖 HTTP 层。
+- 依赖方向是：`cmd` 负责装配；`aiconfig` 依赖 `store`、`provider`、`router`；`server` 依赖 `auth`、`router`、`provider`、`store`；业务包不反过来依赖 HTTP 层。
 
 ## 环境要求
 
@@ -42,11 +43,11 @@
 ```powershell
 # 1. 基于模板创建本地配置
 Copy-Item .env.example .env
-# 编辑 .env，填入 SPARK_MYSQL_DSN（本地数据库为 switch）
+# 编辑 .env，填入 SPARK_MYSQL_DSN（本地数据库为 switch），并设置独立的 SPARK_ADMIN_API_KEY
 
 # 2. 在项目根目录启动服务
-# 首次启动会自动创建数据表；如果数据库还没有配置启用的上游/模型，启动会提示错误，
-# 先按下方“MySQL 存储”章节插入 upstreams 和 ai_models 配置，再重新启动。
+# 首次启动会自动创建数据表；数据库里还没有模型也可以启动，启动日志会告警。
+# 之后用下方“管理接口”添加上游与模型即可（无需重启），也可以直接执行 SQL。
 go run ./cmd/spark-switch
 
 # 3. 另开一个终端检查健康状态（不需要 API Key）
@@ -74,6 +75,7 @@ curl.exe -H "Authorization: Bearer h0B1AXN34yUmK4xr" http://localhost:8080/v1/pi
 | `SPARK_LOG_LEVEL` | `info` | 日志级别：debug / info / warn / error |
 | `SPARK_LOG_FILE` | 空（只输出控制台） | 可选，日志文件路径；非空时控制台和文件同时输出 |
 | `SPARK_API_KEY` | 空（`/v1` 请求全部 401） | 调用业务 API 的访问 Key；当前开发阶段固定值见下方“API 鉴权” |
+| `SPARK_ADMIN_API_KEY` | 空（管理接口全部 401） | `/admin/...` 管理接口的访问 Key，必须与 `SPARK_API_KEY` 不同；建议使用随机长字符串 |
 | `SPARK_MYSQL_DSN` | 必填 | MySQL 连接串；启动时加载 `upstreams`/`ai_models`，并把请求日志写入 `request_logs` |
 | `SPARK_SHUTDOWN_TIMEOUT` | `10s` | 优雅关闭最长等待时间 |
 
@@ -172,7 +174,7 @@ SPARK_MYSQL_DSN=user:password@tcp(127.0.0.1:3306)/switch?charset=utf8mb4&parseTi
 
 1. 打开 MySQL 连接池并调用 `Ping` 验证连接，连接失败则启动失败；
 2. 执行 `internal/store/migrations` 下的内嵌 SQL 迁移，并把已执行版本记录到 `schema_migrations`；
-3. 从数据库加载启用的上游（`upstreams`）和模型路由（`ai_models`），构建 provider 与 Router；
+3. 从数据库加载启用的上游（`upstreams`）和模型路由（`ai_models`），构建 provider 与 Router；管理接口修改配置后也会触发同样的加载并热替换路由；
 4. 每次带 `model_code` 的聊天请求处理完成后，把一条记录写入 `request_logs`。
 
 ### 表结构
@@ -185,7 +187,7 @@ SPARK_MYSQL_DSN=user:password@tcp(127.0.0.1:3306)/switch?charset=utf8mb4&parseTi
 
 ### 配置上游和模型
 
-启动时只加载 `enabled=1` 的上游和模型；`protocol` 目前支持 `openai`（OpenAI Chat Completions 兼容协议）。如果数据库里还没有启用的模型，服务会启动失败并提示 `数据库中未配置启用的模型（ai_models）`。插入示例：
+启动时只加载 `enabled=1` 的上游和模型；`protocol` 目前支持 `openai`（OpenAI Chat Completions 兼容协议）。服务允许在没有任何模型的情况下启动（启动日志会告警），此时聊天请求返回 400 `unsupported model`；推荐通过下方“管理接口”配置，增加后立即生效。也可以直接执行 SQL：
 
 ```sql
 -- 新增上游：DeepSeek 使用 OpenAI 兼容协议
@@ -204,7 +206,7 @@ SELECT 'deepseek-v4-pro', id, 1 FROM upstreams WHERE name = 'deepseek';
 
 - `model_code` 是客户端请求体里的 `model` 代号，也是当前发往上游的模型名；暂不做别名重写；
 - 如果某个启用的模型引用了未启用的上游，启动时的路由构建会失败；
-- 修改上游 Key 可以直接更新 `upstreams.api_key`，重启后生效；
+- 推荐通过管理接口修改上游 Key，写库后立即热加载；直接修改数据库不会自动通知服务，需要重启后生效；
 - 上游 API Key 当前以明文保存在数据库中，仅用于本地开发；生产环境应加密存储或者由密钥管理系统注入。
 
 ### 请求日志落库
@@ -232,6 +234,99 @@ LIMIT 20;
 - 本地开发使用 root 账号只是为了方便，生产环境应使用最小权限的专用账号，并把 DSN 放进 Secret 管理。
 
 
+
+## 管理接口（配置上游与模型）
+
+除了直接写 SQL，也可以通过受保护的 HTTP 接口手动配置上游 API 和模型路由。管理接口使用**独立的管理 Key**，与客户端 `SPARK_API_KEY` 隔离。
+
+在本地 `.env` 中设置：
+
+```dotenv
+SPARK_ADMIN_API_KEY=请替换成足够长的随机字符串
+```
+
+请求头携带 `Authorization: Bearer <SPARK_ADMIN_API_KEY>`。未配置该变量时，所有管理接口返回 401；客户端 Key 也不能访问管理接口。
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| `GET` | `/admin/upstreams` | 查看全部上游（含禁用），不返回 `api_key` |
+| `POST` | `/admin/upstreams` | 新增上游（接口地址、Key、protocol） |
+| `PATCH` | `/admin/upstreams/{id}` | 修改上游，只传要改的字段；不传 `api_key` 表示保留原 Key |
+| `DELETE` | `/admin/upstreams/{id}` | 删除上游；仍被模型引用时返回 409 |
+| `GET` | `/admin/models` | 查看全部模型路由（含禁用） |
+| `POST` | `/admin/models` | 新增模型 |
+| `PATCH` | `/admin/models/{id}` | 修改模型 |
+| `DELETE` | `/admin/models/{id}` | 删除模型 |
+
+所有写操作成功后会立即从数据库重新加载配置并原子替换 Router，**不需要重启服务**。若重载失败（例如数据库中已有其他无效配置，或重载期间数据库不可用），接口返回 500，旧路由保持不变。
+
+### 新增上游
+
+```powershell
+$adminKey = '<SPARK_ADMIN_API_KEY>'
+$body = '{"name":"deepseek","protocol":"openai","base_url":"https://api.deepseek.com","api_key":"sk-你的Key","enabled":true}'
+$body | curl.exe -sS -X POST http://localhost:8080/admin/upstreams `
+  -H "Authorization: Bearer $adminKey" `
+  -H "Content-Type: application/json" `
+  --data-binary "@-"
+```
+
+响应示例（`api_key` 只入不返，只返回 `has_api_key`）：
+
+```json
+{"id":1,"name":"deepseek","protocol":"openai","base_url":"https://api.deepseek.com","enabled":true,"has_api_key":true}
+```
+
+- `protocol` 当前只支持 `openai`；
+- `base_url` 必须是 http 或 https，写入时会去掉末尾的 `/`；
+- 创建时 `api_key` 必填；`enabled` 默认 `true`；
+- 新增的上游会被立即加载，但还需要至少一个启用的模型才能被客户端使用。
+
+### 新增模型
+
+用 `GET /admin/upstreams` 拿到上游 `id` 后：
+
+```powershell
+$body = '{"model_code":"deepseek-flash","upstream_id":1,"enabled":true}'
+$body | curl.exe -sS -X POST http://localhost:8080/admin/models `
+  -H "Authorization: Bearer $adminKey" `
+  -H "Content-Type: application/json" `
+  --data-binary "@-"
+```
+
+响应示例：
+
+```json
+{"id":1,"model_code":"deepseek-flash","upstream_id":1,"enabled":true}
+```
+
+- `model_code` 必须唯一，它是客户端请求体里的 `model`，也是当前发往上游的模型名；
+- `upstream_id` 必须指向存在的上游；启用的模型必须挂在启用的上游上；
+- 创建成功后可以立即调用 `POST /v1/chat/completions` 使用该模型。
+
+### 修改、启用/禁用与删除
+
+```powershell
+# 修改上游 API Key（不传 api_key 时保留原值）
+$body = '{"api_key":"sk-新的Key"}'
+$body | curl.exe -sS -X PATCH http://localhost:8080/admin/upstreams/1 -H "Authorization: Bearer $adminKey" -H "Content-Type: application/json" --data-binary "@-"
+
+# 禁用模型
+$body = '{"enabled":false}'
+$body | curl.exe -sS -X PATCH http://localhost:8080/admin/models/1 -H "Authorization: Bearer $adminKey" -H "Content-Type: application/json" --data-binary "@-"
+
+# 删除（先删模型，再删上游）
+curl.exe -sS -X DELETE http://localhost:8080/admin/models/1 -H "Authorization: Bearer $adminKey"
+curl.exe -sS -X DELETE http://localhost:8080/admin/upstreams/1 -H "Authorization: Bearer $adminKey"
+```
+
+- `PATCH` 至少传一个字段；`api_key` 不允许改成空字符串；
+- 上游下仍有启用的模型时不能禁用上游；仍有任何模型（包括禁用）引用时不能删除上游；两种情况都返回 409，需要先处理这些模型；
+- 禁用模型后立即从路由表移除，对应请求返回 400 `unsupported model`；重新启用后立即恢复；
+- 管理接口不返回上游 `api_key`；要看是否已配置只能看 `has_api_key`；
+- 直接修改 MySQL 不会自动触发重载，需要重启服务；通过管理接口写入才会主动 Reload。
+
+> 管理 Key 是本地开发/自用的管理凭证，必须与客户端 Key 区分，不要提交到 Git；后续接入用户体系后应增加角色、审计与更细粒度权限。管理接口不会把请求体（其中可能含 `api_key`）写入日志。
 
 ## API 鉴权（开发阶段）
 
@@ -283,7 +378,7 @@ curl.exe -i -H "Authorization: Bearer h0B1AXN34yUmK4xr" http://localhost:8080/v1
 
 ## 聊天代理
 
-聊天代理使用 OpenAI Chat Completions 兼容协议。上游配置来自 MySQL（`upstreams` / `ai_models`），启动时由 `store.LoadAIConfig` 加载并构建 provider 与 Router；环境变量不再配置上游 URL、Key 或模型路由。DeepSeek 的接口说明见 [DeepSeek API 文档](https://api-docs.deepseek.com/zh-cn/)。
+聊天代理使用 OpenAI Chat Completions 兼容协议。上游配置来自 MySQL（`upstreams` / `ai_models`），启动时由 `aiconfig.Manager` 加载并构建 provider 与 Router；管理接口修改配置后会触发热重载，无需重启。环境变量不再配置上游 URL、Key 或模型路由。DeepSeek 的接口说明见 [DeepSeek API 文档](https://api-docs.deepseek.com/zh-cn/)。
 
 客户端请求体必须包含 `model`（模型代号），例如当前官方文档中的 `deepseek-flash`、`deepseek-v4-pro`（以官方文档为准）。网关在 `ai_models` 中查找启用且匹配的记录，再把请求转发到对应上游的：
 
@@ -296,7 +391,7 @@ curl.exe -i -H "Authorization: Bearer h0B1AXN34yUmK4xr" http://localhost:8080/v1
 - 请求体必须包含非空的 `model`；缺少时返回 400 `model is required`；
 - `model` 必须匹配某个启用的 `ai_models.model_code`；没有配置路由时返回 400 `unsupported model: <model>`，不会向任何上游发请求；
 - 一个模型通过 `upstream_id` 关联一个上游，同一个上游可以挂多个模型；上游由 `upstreams` 表中的 `protocol`、`base_url`、`api_key` 描述；
-- 启动时会校验配置：上游必须提供 `name`、`protocol`、`base_url`、`api_key`，模型引用的上游必须已启用，否则服务启动失败（fail fast）；
+- 启动时和管理接口触发重载时都会校验配置：上游必须提供 `name`、`protocol`、`base_url`、`api_key`，模型引用的上游必须已启用；启动时校验失败会直接退出，运行时重载失败则保留旧路由；
 - 当前路由不会改写请求里的模型名，也不会做“对外别名 → 上游模型名”的映射；`model_code` 原样传给上游。
 
 上游服务的统一接口定义在 [internal/provider/provider.go](internal/provider/provider.go)：
@@ -309,8 +404,8 @@ type ChatProvider interface {
 
 `provider.Client` 实现了这个接口（OpenAI 兼容协议），聊天 handler 只依赖 `router.Router` 返回的 `provider.ChatProvider`。后续接入其他模型时：
 
-1. 如果仍是 OpenAI 兼容协议：在 `upstreams` 表新增一条 `protocol='openai'` 的记录，再在 `ai_models` 中配置模型代号，无需改代码；
-2. 如果是 Anthropic/Gemini 等非 OpenAI 协议：实现一个新的 `provider.ChatProvider` 类型，并在 `cmd/spark-switch/main.go` 构建 provider 的 `switch upstream.Protocol` 中增加对应分支；之后同样通过数据库配置启用；
+1. 如果仍是 OpenAI 兼容协议：通过管理接口或 SQL 在 `upstreams` 表新增一条 `protocol='openai'` 的记录，再在 `ai_models` 中配置模型代号，无需改代码；
+2. 如果是 Anthropic/Gemini 等非 OpenAI 协议：实现一个新的 `provider.ChatProvider` 类型，并在 `internal/aiconfig/manager.go` 构建 provider 的 `switch upstream.Protocol` 中增加对应分支；之后同样通过数据库配置启用；
 3. `router.Router` 与聊天 handler 的接口保持不变。
 
 ### 非流式调用示例
@@ -344,7 +439,7 @@ $body | curl.exe -N -sS -X POST http://localhost:8080/v1/chat/completions `
 - **鉴权**：调用方必须携带自己的 `Authorization: Bearer <SPARK_API_KEY>`；转发到上游时会替换为对应 `upstreams.api_key` 的 `Authorization: Bearer <上游 Key>`，客户端的 Authorization 不会被转发。
 - **响应头**：过滤 `Connection`、`Transfer-Encoding` 等逐跳头和 `Content-Length`，其余上游响应头（如 `Content-Type`、`Retry-After`）透传。
 - **错误映射**：
-  - 上游配置缺少 api_key：启动阶段会拒绝；运行期若上游实现返回未配置错误，映射为 503 `upstream is not configured`；
+  - 上游配置缺少 api_key：启动阶段与管理接口都会拒绝；运行期若上游实现返回未配置错误，映射为 503 `upstream is not configured`；
   - 上游返回 401/403（说明数据库中该上游的 api_key 无效或无权）：统一转换为 502 `upstream authentication failed`，不把 401 原样返回，也不透传上游响应体；
   - 上游网络错误：502；上游超时：504；
   - 上游其他状态（如 400、429、5xx）：状态码和响应体原样透传。
@@ -352,7 +447,7 @@ $body | curl.exe -N -sS -X POST http://localhost:8080/v1/chat/completions `
 - **日志**：不记录请求体（可能包含用户提示词）、响应体和上游 API Key；访问日志记录 request_id、方法、路径、状态码、耗时、model_code 与 token 用量，详见“日志”章节。
 - **尚未实现**：模型别名/上游模型名改写、多上游权重与优先级调度、重试/故障转移、用户体系、用量统计与费用计算；这些在后续 M2/M3 中实现。
 
-实现位置：上游接口在 `internal/provider/provider.go`，DeepSeek 客户端在 `internal/provider/client.go`，模型路由在 `internal/router/router.go`，token 用量解析在 `internal/usage/usage.go`，MySQL 存储与 AI 配置加载在 `internal/store/`（`store.go`、`ai_config.go`、`migrate.go`），聊天代理 handler 在 `internal/server/chat.go`，鉴权在 `internal/server/auth.go`，HTTP 路由注册在 `internal/server/server.go`。
+实现位置：上游接口在 `internal/provider/provider.go`，OpenAI 兼容客户端在 `internal/provider/client.go`，模型路由在 `internal/router/router.go`，AI 配置构建与热重载在 `internal/aiconfig/manager.go`，token 用量解析在 `internal/usage/usage.go`，MySQL 存储与管理 CRUD 在 `internal/store/`（`store.go`、`ai_config.go`、`admin.go`、`migrate.go`），聊天代理 handler 在 `internal/server/chat.go`，管理接口在 `internal/server/admin.go`，鉴权在 `internal/server/auth.go`，HTTP 路由注册在 `internal/server/server.go`。
 
 ## 构建与测试
 
@@ -366,13 +461,14 @@ go test -race ./...   # 需要 C 编译器（mingw-w64），没有时可先跳�
 ## 这个骨架里值得理解的几个 Go 习惯
 
 - **错误显式返回**：每个可能失败的调用都返回 `error`，用 `fmt.Errorf` 加 `%w` 包装并保留调用链。
-- **启动失败就退出**：配置或端口错误立即返回，不带着问题运行。
-- **配置分层**：`.env` 负责进程级配置（端口、日志、MySQL DSN、业务 API Key）；上游 AI 配置（`upstreams`）与模型路由（`ai_models`）从 MySQL 加载。
+- **启动失败就退出**：配置、数据库或路由构建错误立即返回，不带着问题运行；空模型是合法状态，启动时告警，之后可通过管理接口补齐。
+- **配置分层**：`.env` 负责进程级配置（端口、日志、MySQL DSN、客户端与管理 Key）；上游 AI 配置（`upstreams`）与模型路由（`ai_models`）从 MySQL 加载。
 - **context 控制生命周期**：`signal.NotifyContext` 把退出信号变成 `ctx.Done()`；优雅关闭使用新的 `context.WithTimeout`。
 - **请求级观测**：`accessLog` 生成 `request_id` 并通过 context 传递请求状态；handler 只把模型和 usage 写入状态，最后由中间件统一输出一条“请求完成”日志。
 - **goroutine + channel**：`server.Run` 把阻塞的 `ListenAndServe` 放进 goroutine，用 channel 传回错误。
-- **依赖从外部传入**：`New(cfg, logger, authenticator, modelRouter, requestLogs)` 手工装配依赖，明确、可测试，暂时不需要 DI 框架。
-- **存储接口隔离**：访问日志中间件只依赖 `store.RequestLogWriter` 接口，测试用内存实现，生产使用 MySQLStore；数据库访问不散落在 handler 里。
+- **依赖从外部传入**：`New(cfg, server.Dependencies{...})` 手工装配依赖，依赖集合放在结构体中，新增依赖时不用不断修改参数列表；明确、可测试，暂时不需要 DI 框架。
+- **存储接口隔离**：访问日志中间件只依赖 `store.RequestLogWriter` 接口，管理 handler 依赖 `AdminStore`、`ConfigReloader` 接口；测试用内存实现，生产使用 `MySQLStore` 和 `aiconfig.Manager`。
+- **原子热更新**：`Router` 用 `sync.RWMutex` 保护路由表，`Replace` 先完整校验新路由再一次性替换；`aiconfig.Manager` 串行化重载并在失败时保留旧路由，避免一次错误配置影响正在服务的请求。
 - **面向接口**：`provider.ChatProvider` 定义上游能力，DeepSeek 客户端实现它；新增协议只需实现接口并在 `main.go` 的 protocol 分支中接入，新增 OpenAI 兼容上游则只需在数据库配置，聊天 handler 不用改。
 - **多目标日志**：用 `io.MultiWriter` 同时写控制台和文件；用 `slog.Handler` 切换输出格式，日志调用处不用改。
 - **中间件是函数**：`accessLog(logger)(mux)`、`requireAPIKey(authenticator)(apiMux)` 都返回一个新的 `http.Handler`，不依赖第三方框架。
@@ -383,6 +479,7 @@ go test -race ./...   # 需要 C 编译器（mingw-w64），没有时可先跳�
 
 1. 为多个上游增加权重、优先级与健康检查；
 2. 模型别名映射（对外模型名 → 上游真实模型名）；
-3. 在尚未向客户端写出任何字节之前做有限重试与失败转移；
-4. 基于 `request_logs` 增加用量查询、费用计算与按用户/模型的统计（不记录提示词正文）；
-5. 增加更完整的可观测性指标（如 Prometheus）。
+3. 管理接口接入用户权限与审计日志，并将上游 API Key 加密存储；
+4. 在尚未向客户端写出任何字节之前做有限重试与失败转移；
+5. 基于 `request_logs` 增加用量查询、费用计算与按用户/模型的统计（不记录提示词正文）；
+6. 增加更完整的可观测性指标（如 Prometheus）。

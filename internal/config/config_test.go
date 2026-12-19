@@ -16,6 +16,7 @@ func clearEnv(t *testing.T) {
 	t.Setenv(EnvLogLevel, "")
 	t.Setenv(EnvLogFile, "")
 	t.Setenv(EnvAPIKey, "")
+	t.Setenv(EnvAdminAPIKey, "")
 	t.Setenv(EnvMySQLDSN, "")
 	t.Setenv(EnvShutdownTimeout, "")
 }
@@ -41,6 +42,7 @@ func TestLoadOverrides(t *testing.T) {
 	t.Setenv(EnvLogLevel, "DEBUG") // 验证大小写不敏感
 	t.Setenv(EnvLogFile, "logs/test.log")
 	t.Setenv(EnvAPIKey, "AbCdEf1234567890")
+	t.Setenv(EnvAdminAPIKey, "AdminKey12345678")
 	t.Setenv(EnvMySQLDSN, "user:pass@tcp(127.0.0.1:3306)/switch")
 	t.Setenv(EnvShutdownTimeout, "3s")
 
@@ -54,6 +56,7 @@ func TestLoadOverrides(t *testing.T) {
 		LogLevel:        slog.LevelDebug,
 		LogFile:         "logs/test.log",
 		APIKey:          "AbCdEf1234567890",
+		AdminAPIKey:     "AdminKey12345678",
 		MySQLDSN:        "user:pass@tcp(127.0.0.1:3306)/switch",
 		ShutdownTimeout: 3 * time.Second,
 	}

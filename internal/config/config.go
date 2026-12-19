@@ -27,6 +27,9 @@ const (
 	// EnvAPIKey 是调用业务 API（/v1/...）时使用的访问 Key。
 	// 当前阶段使用配置中的固定值；后续接入用户体系后由数据库中的用户 Key 取代。
 	EnvAPIKey = "SPARK_API_KEY"
+	// EnvAdminAPIKey 是管理接口（/admin/...）的访问 Key，与客户端 API Key 隔离。
+	// 为空时管理接口统一返回 401。
+	EnvAdminAPIKey = "SPARK_ADMIN_API_KEY"
 	// EnvMySQLDSN 是 MySQL 连接 DSN（例如 root:password@tcp(127.0.0.1:3306)/switch?...）。
 	// 上游 AI 配置（upstreams、ai_models）从该数据库加载，请求日志也写入该数据库。
 	EnvMySQLDSN = "SPARK_MYSQL_DSN"
@@ -43,6 +46,7 @@ type Config struct {
 	LogLevel        slog.Level
 	LogFile         string
 	APIKey          string
+	AdminAPIKey     string
 	MySQLDSN        string
 	ShutdownTimeout time.Duration
 }
@@ -54,6 +58,7 @@ func Default() Config {
 		LogLevel:        slog.LevelInfo,
 		LogFile:         "", // 默认只输出到控制台；需要落盘时配置 SPARK_LOG_FILE
 		APIKey:          "", // 默认不内置 Key；不配置时业务 API 会拒绝所有请求（fail closed）
+		AdminAPIKey:     "", // 不内置管理 Key；未配置时管理接口不可用
 		MySQLDSN:        "", // 不内置 DSN；启动时必须通过环境变量提供
 		ShutdownTimeout: 10 * time.Second,
 	}
@@ -75,6 +80,10 @@ func Load() (Config, error) {
 
 	if v, ok := os.LookupEnv(EnvAPIKey); ok && v != "" {
 		cfg.APIKey = strings.TrimSpace(v)
+	}
+
+	if v, ok := os.LookupEnv(EnvAdminAPIKey); ok && v != "" {
+		cfg.AdminAPIKey = strings.TrimSpace(v)
 	}
 
 	if v, ok := os.LookupEnv(EnvMySQLDSN); ok && v != "" {

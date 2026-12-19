@@ -26,15 +26,27 @@ type Server struct {
 	shutdownTimeout time.Duration
 }
 
+// Dependencies 是 HTTP 层需要的依赖集合。
+// 用结构体传参可以让构造函数保持稳定，新增依赖时不必不断修改参数列表。
+type Dependencies struct {
+	Logger             *slog.Logger
+	Authenticator      *auth.Authenticator // 客户端 API Key 校验
+	AdminAuthenticator *auth.Authenticator // 管理接口 API Key 校验
+	ModelRouter        *router.Router
+	RequestLogs        store.RequestLogWriter
+	AdminStore         AdminStore
+	ConfigReloader     ConfigReloader
+}
+
 // New 创建服务并完成路由注册。
 //
 // 注意：New 只“组装”，不“启动”。真正监听端口的是 Run。
 // 这样测试可以只测 handler，而不会占用真实端口。
-func New(cfg config.Config, logger *slog.Logger, authenticator *auth.Authenticator, modelRouter *router.Router, requestLogs store.RequestLogWriter) *Server {
+func New(cfg config.Config, deps Dependencies) *Server {
 	return &Server{
 		httpServer: &http.Server{
 			Addr:    cfg.HTTPAddr,
-			Handler: NewHandler(logger, authenticator, modelRouter, requestLogs),
+			Handler: NewHandler(deps),
 
 			// ReadHeaderTimeout：限制客户端把“请求头”发完的时间，
 			// 用来防御慢速请求攻击（Slowloris）。这是 net/http 官方建议必须设置的。
@@ -48,7 +60,7 @@ func New(cfg config.Config, logger *slog.Logger, authenticator *auth.Authenticat
 			//   - 请求体的读取限制与超时，应该在知道接口形态后再按接口精细设置。
 			// 超时不是越短越“安全”，而是要和链路上每一步的实际耗时匹配。
 		},
-		logger:          logger,
+		logger:          deps.Logger,
 		shutdownTimeout: cfg.ShutdownTimeout,
 	}
 }
@@ -56,10 +68,13 @@ func New(cfg config.Config, logger *slog.Logger, authenticator *auth.Authenticat
 // NewHandler 返回 HTTP 路由。
 //
 // 单独暴露出来，测试可以直接用 httptest 调用它，不需要真的监听端口。
-// authenticator 会被注入到 /v1/ 业务路由组的鉴权中间件中，
-// modelRouter 会被注入到聊天代理 handler 中，由模型名称选择上游实现；
-// requestLogs 可以为 nil，表示不把请求日志写入数据库。
-func NewHandler(logger *slog.Logger, authenticator *auth.Authenticator, modelRouter *router.Router, requestLogs store.RequestLogWriter) http.Handler {
+//
+// 路由分组：
+//   - /healthz           运维探针，不需要 API Key；
+//   - /v1/               客户端聊天接口，需要客户端 API Key；
+//   - /admin/            管理与配置接口，需要单独的管理 API Key；
+//     只有同时提供 AdminStore 和 ConfigReloader 时才注册。
+func NewHandler(deps Dependencies) http.Handler {
 	mux := http.NewServeMux()
 
 	// Go 1.22 起，ServeMux 支持“方法 + 路径”模式：
@@ -71,13 +86,21 @@ func NewHandler(logger *slog.Logger, authenticator *auth.Authenticator, modelRou
 	// 新增的接口只要注册到 apiMux 上，就自动受保护。
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("GET /v1/ping", handlePing)
-	apiMux.HandleFunc("POST /v1/chat/completions", handleChatCompletions(modelRouter, logger))
-	mux.Handle("/v1/", requireAPIKey(authenticator)(apiMux))
+	apiMux.HandleFunc("POST /v1/chat/completions", handleChatCompletions(deps.ModelRouter, deps.Logger))
+	mux.Handle("/v1/", requireAPIKey(deps.Authenticator)(apiMux))
+
+	// 管理接口单独使用一条鉴权链，避免普通客户端的 API Key 拥有修改上游配置的权限。
+	if deps.AdminStore != nil && deps.ConfigReloader != nil {
+		admin := newAdminHandler(deps.Logger, deps.AdminStore, deps.ConfigReloader)
+		adminMux := http.NewServeMux()
+		admin.register(adminMux)
+		mux.Handle("/admin/", requireAPIKey(deps.AdminAuthenticator)(adminMux))
+	}
 
 	// 中间件从外到内包裹 mux：
 	// 请求先进入 accessLog，再由它调用 mux 里匹配到的 handler；
-	// /v1/ 的请求还会再经过一层 requireAPIKey。
-	return accessLog(logger, requestLogs)(mux)
+	// /v1/ 和 /admin/ 的请求还会再经过各自的一层 API Key 校验。
+	return accessLog(deps.Logger, deps.RequestLogs)(mux)
 }
 
 // healthResponse 是健康检查的响应体。

@@ -66,12 +66,6 @@ func TestRouterResolve(t *testing.T) {
 func TestNewRejectsInvalidConfiguration(t *testing.T) {
 	upstream := &stubProvider{name: "upstream"}
 
-	t.Run("空路由", func(t *testing.T) {
-		if _, err := New(nil, map[string]provider.ChatProvider{"deepseek": upstream}); err == nil {
-			t.Fatal("空路由期望返回错误")
-		}
-	})
-
 	t.Run("引用未注册的上游", func(t *testing.T) {
 		_, err := New(
 			map[string]string{"deepseek-flash": "missing"},
@@ -98,7 +92,50 @@ func TestNewRejectsInvalidConfiguration(t *testing.T) {
 			map[string]provider.ChatProvider{"deepseek": upstream},
 		)
 		if err == nil {
-			t.Fatal("模型名为空白时期望返回错误")
+			t.Fatal("模型名称为空白时期望返回错误")
 		}
 	})
+}
+
+func TestRouterReplace(t *testing.T) {
+	// 空路由是合法的：服务可以先启动，再通过管理接口配置模型。
+	r, err := New(nil, nil)
+	if err != nil {
+		t.Fatalf("New() 空路由返回错误: %v", err)
+	}
+	if _, err := r.Resolve("model-a"); !errors.Is(err, ErrModelNotFound) {
+		t.Fatalf("空路由 Resolve 错误 = %v，期望 ErrModelNotFound", err)
+	}
+
+	first := &stubProvider{name: "first"}
+	if err := r.Replace(
+		map[string]string{"model-a": "first"},
+		map[string]provider.ChatProvider{"first": first},
+	); err != nil {
+		t.Fatalf("Replace() 返回错误: %v", err)
+	}
+	got, err := r.Resolve("model-a")
+	if err != nil || got != provider.ChatProvider(first) {
+		t.Fatalf("Replace 后 Resolve = %v, %v，期望 first", got, err)
+	}
+
+	// 新配置校验失败时，旧路由必须保持不变。
+	second := &stubProvider{name: "second"}
+	if err := r.Replace(
+		map[string]string{"model-b": "missing"},
+		map[string]provider.ChatProvider{"second": second},
+	); err == nil {
+		t.Fatal("引用未注册上游的 Replace 期望返回错误")
+	}
+	if got, err := r.Resolve("model-a"); err != nil || got != provider.ChatProvider(first) {
+		t.Fatalf("失败的 Replace 不应丢掉旧路由，实际 = %v, %v", got, err)
+	}
+
+	// 空路由的替换应允许，立即生效。
+	if err := r.Replace(nil, nil); err != nil {
+		t.Fatalf("Replace() 空路由返回错误: %v", err)
+	}
+	if _, err := r.Resolve("model-a"); !errors.Is(err, ErrModelNotFound) {
+		t.Fatalf("清空路由后 Resolve 错误 = %v，期望 ErrModelNotFound", err)
+	}
 }

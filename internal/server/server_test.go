@@ -15,6 +15,7 @@ import (
 	"github.com/SymphofFate/spark-switch/internal/config"
 	"github.com/SymphofFate/spark-switch/internal/provider"
 	"github.com/SymphofFate/spark-switch/internal/router"
+	"github.com/SymphofFate/spark-switch/internal/store"
 )
 
 // discardLogger 创建一个把日志丢掉的 logger，避免测试输出被日志刷屏。
@@ -48,7 +49,16 @@ func newTestRouter(t *testing.T) *router.Router {
 
 // newTestHandler 创建不向数据库写请求日志的测试 handler。
 func newTestHandler(logger *slog.Logger, authenticator *auth.Authenticator, modelRouter *router.Router) http.Handler {
-	return NewHandler(logger, authenticator, modelRouter, nil)
+	return newTestHandlerWithLogs(logger, authenticator, modelRouter, nil)
+}
+
+func newTestHandlerWithLogs(logger *slog.Logger, authenticator *auth.Authenticator, modelRouter *router.Router, requestLogs store.RequestLogWriter) http.Handler {
+	return NewHandler(Dependencies{
+		Logger:        logger,
+		Authenticator: authenticator,
+		ModelRouter:   modelRouter,
+		RequestLogs:   requestLogs,
+	})
 }
 
 func TestHealthz(t *testing.T) {
@@ -109,7 +119,11 @@ func TestRunStopsOnContextCancel(t *testing.T) {
 	srv := New(config.Config{
 		HTTPAddr:        addr,
 		ShutdownTimeout: 2 * time.Second,
-	}, discardLogger(), auth.New("test-key"), newTestRouter(t), nil)
+	}, Dependencies{
+		Logger:        discardLogger(),
+		Authenticator: auth.New("test-key"),
+		ModelRouter:   newTestRouter(t),
+	})
 
 	// Run 是阻塞调用，放到 goroutine 里运行，用 channel 接收它的返回值。
 	ctx, cancel := context.WithCancel(context.Background())

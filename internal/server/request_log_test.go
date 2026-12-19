@@ -235,7 +235,7 @@ func TestRequestLogPersistence(t *testing.T) {
 			}
 
 			writer := &recordingRequestLogWriter{}
-			handler := NewHandler(discardLogger(), auth.New(testClientAPIKey), modelRouter, writer)
+			handler := newTestHandlerWithLogs(discardLogger(), auth.New(testClientAPIKey), modelRouter, writer)
 
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, newChatRequest(t, `{"model":"deepseek-flash","messages":[{"role":"user","content":"secret-prompt"}]}`))
@@ -281,7 +281,7 @@ func TestRequestLogPersistence(t *testing.T) {
 
 func TestNonChatRequestsAreNotPersisted(t *testing.T) {
 	writer := &recordingRequestLogWriter{}
-	handler := NewHandler(discardLogger(), auth.New("test-key"), newTestRouter(t), writer)
+	handler := newTestHandlerWithLogs(discardLogger(), auth.New("test-key"), newTestRouter(t), writer)
 
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
@@ -314,7 +314,7 @@ func TestRequestLogPersistenceFailureDoesNotAffectResponse(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 	writer := &recordingRequestLogWriter{err: errors.New("mock database is down")}
-	handler := NewHandler(logger, auth.New(testClientAPIKey), modelRouter, writer)
+	handler := newTestHandlerWithLogs(logger, auth.New(testClientAPIKey), modelRouter, writer)
 
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, newChatRequest(t, `{"model":"deepseek-flash","messages":[]}`))

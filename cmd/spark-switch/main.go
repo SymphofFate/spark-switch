@@ -11,15 +11,13 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
+	"github.com/SymphofFate/spark-switch/internal/aiconfig"
 	"github.com/SymphofFate/spark-switch/internal/auth"
 	"github.com/SymphofFate/spark-switch/internal/config"
 	"github.com/SymphofFate/spark-switch/internal/logging"
-	"github.com/SymphofFate/spark-switch/internal/provider"
-	"github.com/SymphofFate/spark-switch/internal/router"
 	"github.com/SymphofFate/spark-switch/internal/server"
 	"github.com/SymphofFate/spark-switch/internal/store"
 )
@@ -104,63 +102,20 @@ func run() error {
 	}()
 	requestLogs := store.RequestLogWriter(mysqlStore)
 
-	// 3.3 从数据库加载启用的上游 AI 服务（base_url、api_key、protocol）和模型路由。
-	aiCtx, cancelAI := context.WithTimeout(context.Background(), 5*time.Second)
-	aiConfig, err := mysqlStore.LoadAIConfig(aiCtx)
+	// 3.3 从数据库加载 AI 配置，构建 provider 与模型路由。
+	// aiconfig.Manager 支持运行时 Reload：管理接口修改数据库后会调用它，原子替换路由表。
+	aiCtx, cancelAI := context.WithTimeout(context.Background(), 10*time.Second)
+	aiManager, err := aiconfig.NewManager(aiCtx, mysqlStore)
 	cancelAI()
 	if err != nil {
-		return fmt.Errorf("加载数据库 AI 配置: %w", err)
+		return fmt.Errorf("初始化 AI 配置: %w", err)
 	}
+	modelRouter := aiManager.Router()
 
-	// 根据上游配置构建 provider 实现。
-	// 当前支持 protocol=openai（OpenAI Chat Completions 兼容协议），
-	// 以后接入其他协议时在这里增加对应的 provider.ChatProvider 实现。
-	providers := make(map[string]provider.ChatProvider, len(aiConfig.Upstreams))
-	upstreamsByID := make(map[uint64]store.AIUpstream, len(aiConfig.Upstreams))
-	for _, upstream := range aiConfig.Upstreams {
-		if strings.TrimSpace(upstream.Name) == "" {
-			return fmt.Errorf("上游配置缺少 name（id=%d）", upstream.ID)
-		}
-		if strings.TrimSpace(upstream.APIKey) == "" {
-			return fmt.Errorf("上游 %q 未配置 api_key", upstream.Name)
-		}
-
-		var chatProvider provider.ChatProvider
-		switch upstream.Protocol {
-		case "openai":
-			client, err := provider.NewClient(provider.Config{
-				BaseURL: upstream.BaseURL,
-				APIKey:  upstream.APIKey,
-			})
-			if err != nil {
-				return fmt.Errorf("初始化上游 %q: %w", upstream.Name, err)
-			}
-			chatProvider = client
-		default:
-			return fmt.Errorf("上游 %q 使用了不支持的协议 %q", upstream.Name, upstream.Protocol)
-		}
-
-		providers[upstream.Name] = chatProvider
-		upstreamsByID[upstream.ID] = upstream
-	}
-
-	// 把数据库中的 ai_models 路由转换成 router 需要的 map：
-	// model_code -> 上游名称。
-	routes := make(map[string]string, len(aiConfig.Models))
-	for _, model := range aiConfig.Models {
-		upstream, ok := upstreamsByID[model.UpstreamID]
-		if !ok {
-			return fmt.Errorf("模型 %q 引用了未启用的上游 id=%d", model.ModelCode, model.UpstreamID)
-		}
-		routes[model.ModelCode] = upstream.Name
-	}
-	if len(routes) == 0 {
-		return fmt.Errorf("数据库中未配置启用的模型（ai_models）")
-	}
-
-	modelRouter, err := router.New(routes, providers)
-	if err != nil {
-		return fmt.Errorf("初始化模型路由: %w", err)
+	// 3.4 管理接口使用单独的管理 Key，和客户端使用的 SPARK_API_KEY 隔离。
+	adminAuthenticator := auth.New(cfg.AdminAPIKey)
+	if !adminAuthenticator.HasKeys() {
+		logger.Warn("未配置 SPARK_ADMIN_API_KEY，管理接口 /admin/... 将返回 401")
 	}
 
 	logger.Info("配置加载完成",
@@ -169,10 +124,13 @@ func run() error {
 		"log_file", cfg.LogFile,
 		"env_file_loaded", envFileLoaded,
 		"api_auth_enabled", authenticator.HasKeys(), // 只记录是否启用，绝不记录 Key 本身
+		"admin_api_enabled", adminAuthenticator.HasKeys(),
 		"mysql_enabled", true,
-		"upstreams", len(aiConfig.Upstreams),
 		"models", modelRouter.Models(),
 	)
+	if len(modelRouter.Models()) == 0 {
+		logger.Warn("数据库中还没有启用的模型，可通过管理接口 POST /admin/models 配置")
+	}
 
 	// 4. 把系统信号转换成 context 的取消信号。
 	//
@@ -184,7 +142,15 @@ func run() error {
 	defer stop() // 程序退出时释放信号监听资源
 
 	// 5. 组装并启动 HTTP 服务。New 只做组装，Run 才真正监听端口。
-	srv := server.New(cfg, logger, authenticator, modelRouter, requestLogs)
+	srv := server.New(cfg, server.Dependencies{
+		Logger:             logger,
+		Authenticator:      authenticator,
+		AdminAuthenticator: adminAuthenticator,
+		ModelRouter:        modelRouter,
+		RequestLogs:        requestLogs,
+		AdminStore:         mysqlStore,
+		ConfigReloader:     aiManager,
+	})
 	logger.Info("HTTP 服务启动", "addr", cfg.HTTPAddr)
 	if err := srv.Run(ctx); err != nil {
 		// 先通过配置好的 logger 记录一次，保证错误也会进入日志文件；
