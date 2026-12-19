@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SymphofFate/spark-switch/internal/auth"
 	"github.com/SymphofFate/spark-switch/internal/router"
 	"github.com/SymphofFate/spark-switch/internal/store"
 )
@@ -54,7 +53,7 @@ func newLogTestRouter(t *testing.T, p *logTestProvider) *router.Router {
 }
 
 func TestRequestIDHeader(t *testing.T) {
-	handler := newTestHandler(discardLogger(), auth.New("test-key"), newTestRouter(t))
+	handler := newTestHandler(discardLogger(), newTestAuthService(t), newTestRouter(t))
 
 	seen := make(map[string]struct{})
 	for i := 0; i < 2; i++ {
@@ -120,7 +119,7 @@ func TestRequestLogContainsModelAndUsage(t *testing.T) {
 				body:        tc.responseBody,
 			})
 
-			handler := newTestHandler(logger, auth.New(testClientAPIKey), modelRouter)
+			handler := newTestHandler(logger, newTestAuthService(t), modelRouter)
 			requestBody := `{"model":"deepseek-flash","messages":[{"role":"user","content":"` + secretPrompt + `"}]}`
 
 			rec := httptest.NewRecorder()
@@ -232,8 +231,9 @@ func TestRequestLogPersistence(t *testing.T) {
 				body:        tc.responseBody,
 			})
 
+			env := newTestAuthEnv(t)
 			writer := &recordingRequestLogWriter{}
-			handler := newTestHandlerWithLogs(discardLogger(), auth.New(testClientAPIKey), modelRouter, writer)
+			handler := newTestHandlerWithLogs(discardLogger(), env.service, modelRouter, writer)
 
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, newChatRequest(t, `{"model":"deepseek-flash","messages":[{"role":"user","content":"secret-prompt"}]}`))
@@ -254,8 +254,11 @@ func TestRequestLogPersistence(t *testing.T) {
 			if entry.ModelCode != "deepseek-flash" {
 				t.Fatalf("请求日志 model_code = %q，期望 deepseek-flash", entry.ModelCode)
 			}
-			if entry.UserID != nil {
-				t.Fatalf("当前没有用户体系，user_id 应为 nil，实际为 %v", *entry.UserID)
+			if entry.UserID == nil {
+				t.Fatal("请求日志 user_id 应关联当前登录用户，实际为 nil")
+			}
+			if *entry.UserID != env.user.ID {
+				t.Fatalf("请求日志 user_id = %d，期望当前登录用户 %d", *entry.UserID, env.user.ID)
 			}
 			if entry.StatusCode != http.StatusOK {
 				t.Fatalf("请求日志 status_code = %d，期望 200", entry.StatusCode)
@@ -279,7 +282,7 @@ func TestRequestLogPersistence(t *testing.T) {
 
 func TestNonChatRequestsAreNotPersisted(t *testing.T) {
 	writer := &recordingRequestLogWriter{}
-	handler := newTestHandlerWithLogs(discardLogger(), auth.New("test-key"), newTestRouter(t), writer)
+	handler := newTestHandlerWithLogs(discardLogger(), newTestAuthService(t), newTestRouter(t), writer)
 
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
@@ -304,7 +307,7 @@ func TestRequestLogPersistenceFailureDoesNotAffectResponse(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 	writer := &recordingRequestLogWriter{err: errors.New("mock database is down")}
-	handler := newTestHandlerWithLogs(logger, auth.New(testClientAPIKey), modelRouter, writer)
+	handler := newTestHandlerWithLogs(logger, newTestAuthService(t), modelRouter, writer)
 
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, newChatRequest(t, `{"model":"deepseek-flash","messages":[]}`))

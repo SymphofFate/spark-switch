@@ -15,9 +15,13 @@ func clearEnv(t *testing.T) {
 	t.Setenv(EnvHTTPAddr, "")
 	t.Setenv(EnvLogLevel, "")
 	t.Setenv(EnvLogFile, "")
-	t.Setenv(EnvAPIKey, "")
 	t.Setenv(EnvAdminAPIKey, "")
 	t.Setenv(EnvMySQLDSN, "")
+	t.Setenv(EnvRedisAddr, "")
+	t.Setenv(EnvRedisPassword, "")
+	t.Setenv(EnvRedisDB, "")
+	t.Setenv(EnvAuthTokenTTL, "")
+	t.Setenv(EnvAuthAllowRegister, "")
 	t.Setenv(EnvShutdownTimeout, "")
 }
 
@@ -41,9 +45,13 @@ func TestLoadOverrides(t *testing.T) {
 	t.Setenv(EnvHTTPAddr, "127.0.0.1:9090")
 	t.Setenv(EnvLogLevel, "DEBUG") // 验证大小写不敏感
 	t.Setenv(EnvLogFile, "logs/test.log")
-	t.Setenv(EnvAPIKey, "AbCdEf1234567890")
 	t.Setenv(EnvAdminAPIKey, "AdminKey12345678")
 	t.Setenv(EnvMySQLDSN, "user:pass@tcp(127.0.0.1:3306)/switch")
+	t.Setenv(EnvRedisAddr, "127.0.0.1:6379")
+	t.Setenv(EnvRedisPassword, "redis-secret")
+	t.Setenv(EnvRedisDB, "3")
+	t.Setenv(EnvAuthTokenTTL, "24h")
+	t.Setenv(EnvAuthAllowRegister, "false")
 	t.Setenv(EnvShutdownTimeout, "3s")
 
 	cfg, err := Load()
@@ -52,13 +60,17 @@ func TestLoadOverrides(t *testing.T) {
 	}
 
 	want := Config{
-		HTTPAddr:        "127.0.0.1:9090",
-		LogLevel:        slog.LevelDebug,
-		LogFile:         "logs/test.log",
-		APIKey:          "AbCdEf1234567890",
-		AdminAPIKey:     "AdminKey12345678",
-		MySQLDSN:        "user:pass@tcp(127.0.0.1:3306)/switch",
-		ShutdownTimeout: 3 * time.Second,
+		HTTPAddr:          "127.0.0.1:9090",
+		LogLevel:          slog.LevelDebug,
+		LogFile:           "logs/test.log",
+		AdminAPIKey:       "AdminKey12345678",
+		MySQLDSN:          "user:pass@tcp(127.0.0.1:3306)/switch",
+		RedisAddr:         "127.0.0.1:6379",
+		RedisPassword:     "redis-secret",
+		RedisDB:           3,
+		AuthTokenTTL:      24 * time.Hour,
+		AuthAllowRegister: false,
+		ShutdownTimeout:   3 * time.Second,
 	}
 	if cfg != want {
 		t.Fatalf("Load() = %+v, 期望 %+v", cfg, want)
@@ -76,6 +88,11 @@ func TestLoadInvalid(t *testing.T) {
 		{name: "非法日志级别", key: EnvLogLevel, value: "verbose"},
 		{name: "非法时间格式", key: EnvShutdownTimeout, value: "abc"},
 		{name: "非正的关闭超时", key: EnvShutdownTimeout, value: "0s"},
+		{name: "非法的 Redis DB", key: EnvRedisDB, value: "abc"},
+		{name: "负数 Redis DB", key: EnvRedisDB, value: "-1"},
+		{name: "非法 Token 有效期", key: EnvAuthTokenTTL, value: "abc"},
+		{name: "非正的 Token 有效期", key: EnvAuthTokenTTL, value: "0s"},
+		{name: "非法注册开关", key: EnvAuthAllowRegister, value: "maybe"},
 	}
 
 	for _, tc := range cases {

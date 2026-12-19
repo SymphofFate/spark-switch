@@ -30,8 +30,8 @@ type Server struct {
 // 用结构体传参可以让构造函数保持稳定，新增依赖时不必不断修改参数列表。
 type Dependencies struct {
 	Logger             *slog.Logger
-	Authenticator      *auth.Authenticator // 客户端 API Key 校验
-	AdminAuthenticator *auth.Authenticator // 管理接口 API Key 校验
+	AuthService        *auth.Service       // 客户端登录 Token 与用户管理
+	AdminAuthenticator *auth.Authenticator // 管理接口静态管理 Key 校验
 	ModelRouter        *router.Router
 	RequestLogs        store.RequestLogWriter
 	AdminStore         AdminStore
@@ -70,39 +70,53 @@ func New(cfg config.Config, deps Dependencies) *Server {
 // 单独暴露出来，测试可以直接用 httptest 调用它，不需要真的监听端口。
 //
 // 路由分组：
-//   - /healthz           运维探针，不需要 API Key；
-//   - /v1/               客户端聊天接口，需要客户端 API Key；
-//   - /admin/            管理与配置接口，需要单独的管理 API Key；
+//   - /healthz                 运维探针，不需要凭证；
+//   - /v1/auth/register、/v1/auth/login  公开的注册/登录接口，不需要 Token；
+//   - /v1/                     其他客户端接口，需要动态登录 Token（Redis 会话）；
+//   - /admin/                  管理与配置接口，需要管理 Key 或管理员用户的登录 Token；
 //     只有同时提供 AdminStore 和 ConfigReloader 时才注册。
 func NewHandler(deps Dependencies) http.Handler {
 	mux := http.NewServeMux()
 
 	// Go 1.22 起，ServeMux 支持“方法 + 路径”模式：
 	// 这个写法只匹配 GET /healthz；其他方法由标准库自动返回 405 Method Not Allowed。
-	// 健康检查属于运维探针，不要求 API Key，方便容器/Docker/k8s 探活。
+	// 健康检查属于运维探针，不要求凭证，方便容器/Docker/k8s 探活。
 	mux.HandleFunc("GET /healthz", handleHealthz)
 
-	// 业务 API 路由组：所有 /v1/ 请求先经过 requireAPIKey 中间件，再进入 apiMux。
-	// 新增的接口只要注册到 apiMux 上，就自动受保护。
+	// 认证相关 handler 同时提供公开的注册/登录和需要 Token 的退出登录/当前用户。
+	var authHandlers *authHandler
+	if deps.AuthService != nil {
+		authHandlers = newAuthHandler(deps.AuthService, deps.Logger)
+		mux.HandleFunc("POST /v1/auth/register", authHandlers.register)
+		mux.HandleFunc("POST /v1/auth/login", authHandlers.login)
+	}
+
+	// 业务 API 路由组：除上面注册的公开认证接口外，所有 /v1/ 请求先经过 requireUser 中间件，
+	// 再进入 apiMux。新增的接口只要注册到 apiMux 上，就自动要求登录 Token。
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("GET /v1/ping", handlePing)
 	if deps.AdminStore != nil {
 		apiMux.HandleFunc("GET /v1/models", handleAvailableModels(deps.AdminStore, deps.Logger))
 	}
+	if authHandlers != nil {
+		apiMux.HandleFunc("POST /v1/auth/logout", authHandlers.logout)
+		apiMux.HandleFunc("GET /v1/auth/me", authHandlers.me)
+	}
 	apiMux.HandleFunc("POST /v1/chat/completions", handleChatCompletions(deps.ModelRouter, deps.Logger))
-	mux.Handle("/v1/", requireAPIKey(deps.Authenticator)(apiMux))
+	mux.Handle("/v1/", requireUser(deps.AuthService, deps.Logger)(apiMux))
 
-	// 管理接口单独使用一条鉴权链，避免普通客户端的 API Key 拥有修改上游配置的权限。
+	// 管理接口单独使用一条鉴权链：管理 Key 或管理员用户的登录 Token，
+	// 普通用户的 Token 不能修改上游配置和用户。
 	if deps.AdminStore != nil && deps.ConfigReloader != nil {
-		admin := newAdminHandler(deps.Logger, deps.AdminStore, deps.ConfigReloader)
+		admin := newAdminHandler(deps.Logger, deps.AdminStore, deps.ConfigReloader, deps.AuthService)
 		adminMux := http.NewServeMux()
 		admin.register(adminMux)
-		mux.Handle("/admin/", requireAPIKey(deps.AdminAuthenticator)(adminMux))
+		mux.Handle("/admin/", requireAdmin(deps.AdminAuthenticator, deps.AuthService, deps.Logger)(adminMux))
 	}
 
 	// 中间件从外到内包裹 mux：
 	// 请求先进入 accessLog，再由它调用 mux 里匹配到的 handler；
-	// /v1/ 和 /admin/ 的请求还会再经过各自的一层 API Key 校验。
+	// 受保护的 /v1/ 和 /admin/ 请求还会再经过各自的鉴权中间件。
 	return accessLog(deps.Logger, deps.RequestLogs)(mux)
 }
 
@@ -130,8 +144,8 @@ func handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	_ = json.NewEncoder(w).Encode(healthResponse{Status: "ok"})
 }
 
-// handlePing 是 /v1/ 业务路由组下的调试接口，用来验证 API Key 鉴权是否生效。
-// 它和后续的业务接口一样会先经过 requireAPIKey 中间件，只有携带合法 Key 才能访问。
+// handlePing 是 /v1/ 业务路由组下的调试接口，用来验证登录 Token 鉴权是否生效。
+// 它和后续的业务接口一样会先经过 requireUser 中间件，只有携带合法 Token 才能访问。
 func handlePing(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)

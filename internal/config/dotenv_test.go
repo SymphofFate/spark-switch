@@ -97,18 +97,26 @@ func TestLoadDotEnvFeedsConfig(t *testing.T) {
 	unsetEnv(t, EnvHTTPAddr)
 	unsetEnv(t, EnvLogLevel)
 	unsetEnv(t, EnvLogFile)
-	unsetEnv(t, EnvAPIKey)
 	unsetEnv(t, EnvAdminAPIKey)
 	unsetEnv(t, EnvMySQLDSN)
+	unsetEnv(t, EnvRedisAddr)
+	unsetEnv(t, EnvRedisPassword)
+	unsetEnv(t, EnvRedisDB)
+	unsetEnv(t, EnvAuthTokenTTL)
+	unsetEnv(t, EnvAuthAllowRegister)
 	unsetEnv(t, EnvShutdownTimeout)
 
 	path := writeEnvFile(t,
 		"SPARK_HTTP_ADDR=127.0.0.1:19090\n"+
 			"SPARK_LOG_LEVEL=debug\n"+
 			"SPARK_LOG_FILE=logs/test.log\n"+
-			"SPARK_API_KEY=AbCdEf1234567890\n"+
 			"SPARK_ADMIN_API_KEY=AdminKey12345678\n"+
 			"SPARK_MYSQL_DSN=user:pass@tcp(127.0.0.1:3306)/switch\n"+
+			"SPARK_REDIS_ADDR=127.0.0.1:16379\n"+
+			"SPARK_REDIS_PASSWORD=redis-secret\n"+
+			"SPARK_REDIS_DB=2\n"+
+			"SPARK_AUTH_TOKEN_TTL=12h\n"+
+			"SPARK_AUTH_ALLOW_REGISTER=false\n"+
 			"SPARK_SHUTDOWN_TIMEOUT=2s\n",
 	)
 
@@ -126,13 +134,17 @@ func TestLoadDotEnvFeedsConfig(t *testing.T) {
 	}
 
 	want := Config{
-		HTTPAddr:        "127.0.0.1:19090",
-		LogLevel:        slog.LevelDebug,
-		LogFile:         "logs/test.log",
-		APIKey:          "AbCdEf1234567890",
-		AdminAPIKey:     "AdminKey12345678",
-		MySQLDSN:        "user:pass@tcp(127.0.0.1:3306)/switch",
-		ShutdownTimeout: 2 * time.Second,
+		HTTPAddr:          "127.0.0.1:19090",
+		LogLevel:          slog.LevelDebug,
+		LogFile:           "logs/test.log",
+		AdminAPIKey:       "AdminKey12345678",
+		MySQLDSN:          "user:pass@tcp(127.0.0.1:3306)/switch",
+		RedisAddr:         "127.0.0.1:16379",
+		RedisPassword:     "redis-secret",
+		RedisDB:           2,
+		AuthTokenTTL:      12 * time.Hour,
+		AuthAllowRegister: false,
+		ShutdownTimeout:   2 * time.Second,
 	}
 	if cfg != want {
 		t.Fatalf("Load() = %+v，期望 %+v", cfg, want)

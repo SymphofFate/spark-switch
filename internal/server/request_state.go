@@ -21,6 +21,9 @@ type requestState struct {
 	RequestID string
 	Logger    *slog.Logger // 已经带有 request_id 字段的请求级 logger
 
+	// UserID 是鉴权通过后的用户主键；0 表示未鉴权（例如 /healthz 或使用管理 Key 的请求）。
+	UserID uint64
+
 	ModelCode  string
 	Usage      usage.Usage
 	UsageFound bool
