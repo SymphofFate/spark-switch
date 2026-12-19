@@ -77,6 +77,14 @@ func TestEmbeddedAIConfigMigrations(t *testing.T) {
 			"CHANGE COLUMN model model_code",
 			"ADD COLUMN user_id",
 		},
+		"migrations/0005_add_ai_models_upstream_model.sql": {
+			"ALTER TABLE ai_models",
+			"ADD COLUMN upstream_model",
+		},
+		"migrations/0006_backfill_ai_models_upstream_model.sql": {
+			"UPDATE ai_models",
+			"SET upstream_model = model_code",
+		},
 	}
 
 	for path, wants := range checks {

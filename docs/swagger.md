@@ -161,7 +161,7 @@ X-Request-ID: 6f1f0f1a8e874f03bfef0f8b1f0f1a8e
 | `/v1/chat/completions` | 10 MiB |
 | `/admin/upstreams`、`/admin/models` | 1 MiB |
 
-管理接口会拒绝未知 JSON 字段（按“invalid JSON body”返回 `400`）；聊天接口除读取 `model` 外，其余字段原样透传给上游。
+管理接口会拒绝未知 JSON 字段（按“invalid JSON body”返回 `400`）；聊天接口会读取 `model`，在存在映射时把请求体的 `model` 改写为 `upstream_model`，其余字段原样透传给上游。
 
 ---
 
@@ -230,18 +230,18 @@ curl.exe -H "Authorization: Bearer $clientKey" http://localhost:8080/v1/ping
 聊天代理，兼容 OpenAI Chat Completions 协议。网关流程：
 
 1. 读取 JSON 请求体并限制为 10 MiB；
-2. 只校验 `model` 字段，要求它匹配数据库中启用状态的 `ai_models.model_code`；
-3. 根据模型所属上游，把**请求体原样**转发到 `{upstream.base_url}/chat/completions`；
-4. 使用数据库中该上游的 `api_key` 替换 `Authorization` 头；
+2. 校验 `model` 字段，要求它匹配数据库中启用状态的 `ai_models.model_code`（客户端展示模型代号）；
+3. 如果该记录的 `upstream_model` 与 `model_code` 不同，只把请求体中的 `model` 改写为 `upstream_model`；`messages`、`stream`、`thinking` 等其他字段保持不变；
+4. 根据模型所属上游，把改写后的请求转发到 `{upstream.base_url}/chat/completions`，并用该上游的 `api_key` 替换 `Authorization` 头；
 5. 上游返回 JSON 时原样返回，返回 `text/event-stream` 时逐块转发并 Flush。
 
-> 当前不支持“对外模型别名 → 上游真实模型名”的重写：`model` 的值会原样发给上游，因此它必须同时是网关的模型代号和上游认可的模型名。
+> 现在支持“客户端模型代号 → 上游真实模型名”的映射：`ai_models.model_code` 是客户端请求里的 `model`，`ai_models.upstream_model` 是实际发给上游的模型名。多个 `model_code` 可以指向同一个 `upstream_model`，因此同一个上游模型可以配置多个展示/优惠模型代号。客户端模型代号仍会记录在 `request_logs.model_code` 和访问日志中。
 
 **请求体字段**
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `model` | string | 是 | 模型代号；必须匹配启用的 `ai_models.model_code` |
+| `model` | string | 是 | 客户端模型代号；必须匹配启用的 `ai_models.model_code`；转发前会被替换为该记录的 `upstream_model` |
 | `messages` | array&lt;object&gt; | 通常由上游要求 | 消息数组；网关不校验，由上游校验。常见角色：`system`、`user`、`assistant`、`tool` |
 | `stream` | boolean | 否 | 建议显式传 `true` / `false`；`true` 时上游通常返回 SSE |
 | `temperature` | number | 否 | 透传给上游，范围由上游决定 |
@@ -366,6 +366,7 @@ data: [DONE]
 | `503` | `upstream is not configured` | 上游没有配置 API Key（正常配置流程会在启动/重载时拦截） |
 | `504` | `upstream request timed out` | 请求上游超时 |
 | `500` | `failed to resolve model` | 路由解析出现非预期内部错误 |
+| `500` | `failed to prepare upstream request` | 改写请求体中的 `model` 失败（极少见，会记录日志） |
 
 **上游错误透传规则**
 
@@ -391,14 +392,15 @@ data: [DONE]
 | 列表范围 | `GET` 返回所有上游/模型，包括 `enabled=false` 的记录 |
 | 排序 | 按 `id` 升序 |
 | 分页 | 当前没有分页，一次返回全部记录 |
-| 创建默认值 | `enabled` 默认 `true`；上游 `protocol` 默认 `openai` |
+| 创建默认值 | `enabled` 默认 `true`；上游 `protocol` 默认 `openai`；模型 `upstream_model` 缺省等于 `model_code` |
+| 模型映射 | `model_code` 是客户端展示/请求模型代号；`upstream_model` 是实际发给上游的模型名；多个 `model_code` 可以映射到同一个 `upstream_model` |
 | 部分更新 | `PATCH` 只更新请求中出现的字段，至少要传一个字段，否则返回 `400 no fields to update` |
 | 上游 `api_key` | 只写不读：创建/更新时可传，任何响应都不会返回；只能通过 `has_api_key` 判断是否已配置 |
 | 热加载 | 成功的写操作（`POST`、`PATCH`、`DELETE`）写库后立即从数据库重新加载 Router |
 | 热加载失败 | 接口返回 `500`，格式为 `configuration saved but reload failed: ...`；数据库修改已经写入，旧路由仍然有效。此时应先修正配置，再刷新界面 |
 | 直接改库 | 直接修改 MySQL 不会自动触发重载，需要重启服务 |
 | 未知字段 | 请求体中出现未知字段时返回 `400 invalid JSON body` |
-| 长度限制 | 受数据库字段长度限制：上游 `name` 64、`protocol` 32、`base_url` 255、`api_key` 512；模型 `model_code` 64 |
+| 长度限制 | 受数据库字段长度限制：上游 `name` 64、`protocol` 32、`base_url` 255、`api_key` 512；模型 `model_code` 64、`upstream_model` 128 |
 
 ### 6.2 上游接口
 
@@ -609,6 +611,7 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/upstreams `
     {
       "id": 1,
       "model_code": "deepseek-flash",
+      "upstream_model": "deepseek-flash",
       "upstream_id": 1,
       "enabled": true
     }
@@ -622,13 +625,14 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/upstreams `
 
 **Tag**: Admin API · **操作 ID**: `createModel` · **鉴权**: AdminAPIKey
 
-新增模型路由。成功后立即热加载，客户端马上可以使用这个 `model_code` 调用聊天接口。
+新增模型路由。成功后立即热加载，客户端马上可以使用这个 `model_code` 调用聊天接口；实际发给上游的模型名由 `upstream_model` 决定。
 
 **请求体：ModelCreateRequest**
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `model_code` | string | 是 | 模型代号，唯一；首尾空白会被去掉；最长 64；同时作为发往上游的模型名 |
+| `model_code` | string | 是 | 客户端展示/路由模型代号，唯一；首尾空白会被去掉；最长 64 |
+| `upstream_model` | string | 否 | 实际发给上游的模型名；首尾空白会被去掉；最长 128；不传或为空时默认等于 `model_code`；多个 `model_code` 可以共享同一个 `upstream_model` |
 | `upstream_id` | integer (uint64) | 是 | 关联的上游 id，必须存在且大于 0 |
 | `enabled` | boolean | 否 | 默认 `true`；启用时要求关联上游也是启用状态 |
 
@@ -636,7 +640,8 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/upstreams `
 
 ```json
 {
-  "model_code": "relay-model",
+  "model_code": "gpt-4o-mini-promo",
+  "upstream_model": "gpt-4o-mini",
   "upstream_id": 2,
   "enabled": true
 }
@@ -644,7 +649,7 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/upstreams `
 
 ```powershell
 $adminKey = '<SPARK_ADMIN_API_KEY>'
-$body = '{"model_code":"relay-model","upstream_id":2,"enabled":true}'
+$body = '{"model_code":"gpt-4o-mini-promo","upstream_model":"gpt-4o-mini","upstream_id":2,"enabled":true}'
 $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
   -H "Authorization: Bearer $adminKey" `
   -H "Content-Type: application/json" `
@@ -667,7 +672,8 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
 ```json
 {
   "id": 3,
-  "model_code": "relay-model",
+  "model_code": "gpt-4o-mini-promo",
+  "upstream_model": "gpt-4o-mini",
   "upstream_id": 2,
   "enabled": true
 }
@@ -679,7 +685,7 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
 
 **Tag**: Admin API · **操作 ID**: `updateModel` · **鉴权**: AdminAPIKey
 
-部分更新模型路由。修改 `model_code` 会让旧模型代号立即从路由表消失，新代号立即生效；删除或禁用一个模型的最后一条路由后，客户端使用该模型会得到 `400 unsupported model`。
+部分更新模型路由。修改 `model_code` 会让旧模型代号立即从路由表消失，新代号立即生效；修改 `upstream_model` 会改变实际发往上游的模型名；删除或禁用模型后，客户端使用该模型会得到 `400 unsupported model`。
 
 **路径参数**
 
@@ -694,6 +700,7 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `model_code` | string | 否 | 非空字符串；唯一；最长 64 |
+| `upstream_model` | string | 否 | 实际发给上游的模型名；不传表示保留原值；传入时不能为空白；最长 128 |
 | `upstream_id` | integer (uint64) | 否 | 必须大于 0 且指向已存在的上游 |
 | `enabled` | boolean | 否 | 启用时最终关联的上游必须是启用状态 |
 
@@ -701,7 +708,7 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
 
 ```json
 {
-  "enabled": false
+  "upstream_model": "gpt-4o"
 }
 ```
 
@@ -710,7 +717,7 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
 | 状态码 | 响应模型 | 说明 |
 | --- | --- | --- |
 | `200` | [Model](#model) | 更新成功 |
-| `400` | [ErrorResponse](#errorresponse) | JSON 非法、无字段、字段校验失败、上游不存在或上游已禁用 |
+| `400` | [ErrorResponse](#errorresponse) | JSON 非法、无字段、字段校验失败、`upstream_model` 为空、上游不存在或上游已禁用 |
 | `401` | [ErrorResponse](#errorresponse) | 管理 Key 缺失或无效 |
 | `404` | [ErrorResponse](#errorresponse) | 模型不存在（`record not found`） |
 | `409` | [ErrorResponse](#errorresponse) | `model_code` 重复（`record already exists`） |
@@ -722,9 +729,10 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
 ```json
 {
   "id": 3,
-  "model_code": "relay-model",
+  "model_code": "gpt-4o-mini-promo",
+  "upstream_model": "gpt-4o",
   "upstream_id": 2,
-  "enabled": false
+  "enabled": true
 }
 ```
 
@@ -763,6 +771,7 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
 | `400` | `invalid base_url: ...` | base_url 为空、缺少主机名或不是 http/https |
 | `400` | `api_key is required` / `api_key must not be empty` | 创建时未给 Key；更新时传了空 Key |
 | `400` | `model_code is required` / `model_code must not be empty` | 模型代号缺失或为空 |
+| `400` | `upstream_model must not be empty` | 更新模型时把 `upstream_model` 传成空字符串 |
 | `400` | `upstream_id is required` / `upstream_id must be greater than 0` | 模型缺少上游 id 或 id 非法 |
 | `400` | `upstream not found` | 模型引用的上游不存在 |
 | `400` | `cannot enable a model for a disabled upstream` | 模型启用但关联上游已禁用 |
@@ -840,7 +849,8 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `id` | integer (uint64) | 是 | 模型路由主键 |
-| `model_code` | string | 是 | 客户端请求使用的模型代号，唯一 |
+| `model_code` | string | 是 | 客户端展示/请求使用的模型代号，唯一 |
+| `upstream_model` | string | 是 | 实际发给上游的模型名 |
 | `upstream_id` | integer (uint64) | 是 | 关联的上游 id |
 | `enabled` | boolean | 是 | 是否启用 |
 
@@ -848,7 +858,8 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `model_code` | string | 是 | 唯一模型代号，≤64 个字符；同时作为上游模型名 |
+| `model_code` | string | 是 | 唯一客户端模型代号，≤64 个字符 |
+| `upstream_model` | string | 否 | 实际发给上游的模型名，≤128 个字符；不传或为空时默认等于 `model_code` |
 | `upstream_id` | integer (uint64) | 是 | 关联的上游 id，必须存在 |
 | `enabled` | boolean | 否 | 默认 `true`；启用时上游必须启用 |
 
@@ -857,6 +868,7 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `model_code` | string | 否 | 非空，≤64 个字符，唯一 |
+| `upstream_model` | string | 否 | 实际发给上游的模型名；不传则保留原值；传入时不能为空白；≤128 个字符 |
 | `upstream_id` | integer (uint64) | 否 | 必须大于 0 且存在 |
 | `enabled` | boolean | 否 | 启用时关联上游必须启用 |
 
@@ -915,7 +927,7 @@ export default {
 
 1. `GET /admin/upstreams` 和 `GET /admin/models` 并行加载当前配置；
 2. 新增上游：`POST /admin/upstreams`，从响应拿到上游 `id`；
-3. 新增模型：`POST /admin/models`，填 `model_code` 和上一步的 `upstream_id`；
+3. 新增模型：`POST /admin/models`，填 `model_code`、`upstream_model`（可省略，默认等于 `model_code`）和上一步的 `upstream_id`；
 4. 每次写操作成功后可以直接刷新列表；服务端已经热加载，无需重启；
 5. 如果写操作返回 `500` 且消息包含 `reload failed`，提示用户配置已保存但尚未生效，重新加载查询后修正配置。
 
@@ -936,7 +948,7 @@ export default {
 
 ### 8.5 前端需要知道的当前限制
 
-- `model` 不做别名映射：`model_code` 必须与上游接受的模型名一致。
+- 模型映射已支持：客户端请求填 `model_code`，网关转发前把请求体的 `model` 改写为 `upstream_model`；多个 `model_code` 可以映射到同一个上游模型。优惠定价/计费本身尚未实现，映射目前只影响路由和实际发往上游的模型名。
 - 聊天请求只强制校验 `model`；`messages` 等字段由上游校验，错误消息也可能来自上游。
 - 上游返回的 `401/403` 会被网关转成 `502`，不要把它当作前端 Key 失效。
 - 上游其他错误状态码会被原样透传，响应体不保证符合网关的 `ErrorResponse`。
@@ -954,6 +966,7 @@ export default {
 | `GET /v1/models`（客户端查询模型列表） | 未实现；管理接口 `GET /admin/models` 可查看全部模型，但需要管理 Key |
 | 请求日志 / 用量查询 | 未实现；`request_logs` 只写入数据库 |
 | 用户、用户 API Key、额度与计费 | 未实现；当前只有一对客户端/管理固定 Key |
+| 基于模型代号的优惠定价 / 费用计算 | 未实现；目前只支持把多个 `model_code` 映射到同一个 `upstream_model` |
 | 管理接口分页、按 id 查询、批量操作 | 未实现 |
 | CORS 预检与跨域响应头 | 未实现；本地开发请用代理 |
 | Prometheus / 其他监控指标 | 未实现 |

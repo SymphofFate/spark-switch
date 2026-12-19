@@ -52,20 +52,20 @@ func (m *Manager) Reload(ctx context.Context) error {
 		return fmt.Errorf("加载 AI 配置: %w", err)
 	}
 
-	providers, routes, err := build(cfg)
+	routes, err := build(cfg)
 	if err != nil {
 		return err
 	}
 
 	if m.router == nil {
-		r, err := router.New(routes, providers)
+		r, err := router.New(routes)
 		if err != nil {
 			return err
 		}
 		m.router = r
 		return nil
 	}
-	return m.router.Replace(routes, providers)
+	return m.router.Replace(routes)
 }
 
 // Router 返回当前 Router。
@@ -74,20 +74,20 @@ func (m *Manager) Router() *router.Router {
 	return m.router
 }
 
-// build 把数据库配置转换为 provider 注册表和“模型 -> 上游名称”路由表。
-func build(cfg store.AIConfig) (map[string]provider.ChatProvider, map[string]string, error) {
+// build 把数据库配置转换为“模型代号 -> provider + 上游模型名”的路由表。
+func build(cfg store.AIConfig) (map[string]router.Target, error) {
 	providers := make(map[string]provider.ChatProvider, len(cfg.Upstreams))
 	upstreamsByID := make(map[uint64]store.AIUpstream, len(cfg.Upstreams))
 
 	for _, upstream := range cfg.Upstreams {
 		if strings.TrimSpace(upstream.Name) == "" {
-			return nil, nil, fmt.Errorf("上游配置缺少 name（id=%d）", upstream.ID)
+			return nil, fmt.Errorf("上游配置缺少 name（id=%d）", upstream.ID)
 		}
 		if strings.TrimSpace(upstream.APIKey) == "" {
-			return nil, nil, fmt.Errorf("上游 %q 未配置 api_key", upstream.Name)
+			return nil, fmt.Errorf("上游 %q 未配置 api_key", upstream.Name)
 		}
 		if _, exists := providers[upstream.Name]; exists {
-			return nil, nil, fmt.Errorf("上游名称 %q 重复", upstream.Name)
+			return nil, fmt.Errorf("上游名称 %q 重复", upstream.Name)
 		}
 
 		var chatProvider provider.ChatProvider
@@ -98,25 +98,31 @@ func build(cfg store.AIConfig) (map[string]provider.ChatProvider, map[string]str
 				APIKey:  upstream.APIKey,
 			})
 			if err != nil {
-				return nil, nil, fmt.Errorf("初始化上游 %q: %w", upstream.Name, err)
+				return nil, fmt.Errorf("初始化上游 %q: %w", upstream.Name, err)
 			}
 			chatProvider = client
 		default:
-			return nil, nil, fmt.Errorf("上游 %q 使用了不支持的协议 %q", upstream.Name, upstream.Protocol)
+			return nil, fmt.Errorf("上游 %q 使用了不支持的协议 %q", upstream.Name, upstream.Protocol)
 		}
 
 		providers[upstream.Name] = chatProvider
 		upstreamsByID[upstream.ID] = upstream
 	}
 
-	routes := make(map[string]string, len(cfg.Models))
+	routes := make(map[string]router.Target, len(cfg.Models))
 	for _, model := range cfg.Models {
 		upstream, ok := upstreamsByID[model.UpstreamID]
 		if !ok {
-			return nil, nil, fmt.Errorf("模型 %q 引用了未启用的上游 id=%d", model.ModelCode, model.UpstreamID)
+			return nil, fmt.Errorf("模型 %q 引用了未启用的上游 id=%d", model.ModelCode, model.UpstreamID)
 		}
-		routes[model.ModelCode] = upstream.Name
+		if strings.TrimSpace(model.UpstreamModel) == "" {
+			return nil, fmt.Errorf("模型 %q 未配置 upstream_model", model.ModelCode)
+		}
+		routes[model.ModelCode] = router.Target{
+			Provider:      providers[upstream.Name],
+			UpstreamModel: model.UpstreamModel,
+		}
 	}
 
-	return providers, routes, nil
+	return routes, nil
 }

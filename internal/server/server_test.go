@@ -37,10 +37,9 @@ func newTestRouter(t *testing.T) *router.Router {
 		t.Fatalf("创建测试上游客户端失败: %v", err)
 	}
 
-	r, err := router.New(
-		map[string]string{"test-model": "test-upstream"},
-		map[string]provider.ChatProvider{"test-upstream": client},
-	)
+	r, err := router.New(map[string]router.Target{
+		"test-model": {Provider: client, UpstreamModel: "test-model"},
+	})
 	if err != nil {
 		t.Fatalf("创建测试模型路由器失败: %v", err)
 	}

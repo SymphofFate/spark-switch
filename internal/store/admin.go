@@ -189,7 +189,7 @@ func (s *MySQLStore) ListModels(ctx context.Context) ([]AIModel, error) {
 	}
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, model_code, upstream_id, enabled
+		SELECT id, model_code, upstream_model, upstream_id, enabled
 		FROM ai_models
 		ORDER BY id
 	`)
@@ -202,7 +202,13 @@ func (s *MySQLStore) ListModels(ctx context.Context) ([]AIModel, error) {
 	for rows.Next() {
 		var model AIModel
 		var enabled int
-		if err := rows.Scan(&model.ID, &model.ModelCode, &model.UpstreamID, &enabled); err != nil {
+		if err := rows.Scan(
+			&model.ID,
+			&model.ModelCode,
+			&model.UpstreamModel,
+			&model.UpstreamID,
+			&enabled,
+		); err != nil {
 			return nil, fmt.Errorf("读取 ai_models: %w", err)
 		}
 		model.Enabled = enabled != 0
@@ -223,10 +229,10 @@ func (s *MySQLStore) GetModel(ctx context.Context, id uint64) (AIModel, error) {
 	var model AIModel
 	var enabled int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, model_code, upstream_id, enabled
+		SELECT id, model_code, upstream_model, upstream_id, enabled
 		FROM ai_models
 		WHERE id = ?
-	`, id).Scan(&model.ID, &model.ModelCode, &model.UpstreamID, &enabled)
+	`, id).Scan(&model.ID, &model.ModelCode, &model.UpstreamModel, &model.UpstreamID, &enabled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AIModel{}, ErrNotFound
 	}
@@ -244,9 +250,9 @@ func (s *MySQLStore) CreateModel(ctx context.Context, model AIModel) (uint64, er
 	}
 
 	result, err := s.db.ExecContext(ctx, `
-		INSERT INTO ai_models (model_code, upstream_id, enabled)
-		VALUES (?, ?, ?)
-	`, model.ModelCode, model.UpstreamID, boolToTinyInt(model.Enabled))
+		INSERT INTO ai_models (model_code, upstream_model, upstream_id, enabled)
+		VALUES (?, ?, ?, ?)
+	`, model.ModelCode, model.UpstreamModel, model.UpstreamID, boolToTinyInt(model.Enabled))
 	if err != nil {
 		return 0, mapMySQLError(err)
 	}
@@ -265,9 +271,9 @@ func (s *MySQLStore) UpdateModel(ctx context.Context, model AIModel) error {
 
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE ai_models
-		SET model_code = ?, upstream_id = ?, enabled = ?
+		SET model_code = ?, upstream_model = ?, upstream_id = ?, enabled = ?
 		WHERE id = ?
-	`, model.ModelCode, model.UpstreamID, boolToTinyInt(model.Enabled), model.ID)
+	`, model.ModelCode, model.UpstreamModel, model.UpstreamID, boolToTinyInt(model.Enabled), model.ID)
 	if err != nil {
 		return mapMySQLError(err)
 	}

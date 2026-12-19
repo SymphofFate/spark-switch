@@ -40,9 +40,9 @@ var hopByHopHeaders = map[string]struct{}{
 // handleChatCompletions 返回处理聊天请求的 handler。
 //
 // 当前行为：
-//   - 接收 JSON 请求体，读取其中的 model 字段，并交给 Router 选择对应的上游实现；
-//   - 请求体原样转发给上游的 /chat/completions，模型名、messages、stream、thinking
-//     等字段都透传，由上游校验；
+//   - 接收 JSON 请求体，读取其中的 model 字段（客户端模型代号），交给 Router 选择上游；
+//   - 如果配置了映射，把请求体中的 model 改写为上游实际模型名，其他字段原样透传；
+//   - 请求体转发给上游的 /chat/completions，messages、stream、thinking 等由上游校验；
 //   - 上游的流式响应（text/event-stream）逐块读取并 Flush 给调用方；
 //   - 调用方的 context 会传递给上游，客户端断开时上游请求随之取消。
 //
@@ -89,21 +89,33 @@ func handleChatCompletions(modelRouter *router.Router, baseLogger *slog.Logger) 
 			state.ModelCode = requestMeta.Model
 		}
 
-		upstream, err := modelRouter.Resolve(requestMeta.Model)
+		target, err := modelRouter.Resolve(requestMeta.Model)
 		if err != nil {
 			if errors.Is(err, router.ErrModelNotFound) {
 				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("unsupported model: %s", requestMeta.Model))
 				return
 			}
 			// Resolve 目前只会返回 ErrModelNotFound，这里针对其他潜在错误做防御性处理。
-			logger.Error("解析模型路由失败", "error", err, "model", requestMeta.Model)
+			logger.Error("解析模型路由失败", "error", err, "model_code", requestMeta.Model)
 			writeJSONError(w, http.StatusInternalServerError, "failed to resolve model")
 			return
 		}
 
-		// 3. 调用上游。r.Context() 表示调用方的请求生命周期：
+		// 3. 如有映射，把请求体中的 model 从客户端代号改写为上游实际模型名。
+		// 没有映射（两个名字相同）时直接使用原始 body，避免不必要的重新序列化。
+		upstreamBody := body
+		if target.UpstreamModel != requestMeta.Model {
+			upstreamBody, err = rewriteRequestBodyModel(body, target.UpstreamModel)
+			if err != nil {
+				logger.Error("改写上游模型名失败", "error", err, "model_code", requestMeta.Model)
+				writeJSONError(w, http.StatusInternalServerError, "failed to prepare upstream request")
+				return
+			}
+		}
+
+		// 4. 调用上游。r.Context() 表示调用方的请求生命周期：
 		//    客户端断开连接时它会被取消，上游实现会把这个 context 传给上游请求。
-		resp, err := upstream.ChatCompletions(r.Context(), body)
+		resp, err := target.Provider.ChatCompletions(r.Context(), upstreamBody)
 		if err != nil {
 			// 客户端已经取消/断开，响应无人接收，直接返回即可。
 			if r.Context().Err() != nil {
@@ -126,11 +138,11 @@ func handleChatCompletions(modelRouter *router.Router, baseLogger *slog.Logger) 
 		}
 		defer resp.Body.Close()
 
-		// 4. 上游返回 401/403 说明网关配置的上游 Key 无效/无权限。
+		// 5. 上游返回 401/403 说明网关配置的上游 Key 无效/无权限。
 		//    不能把 401 原样返回给调用方，否则对方会误以为自己的 API Key 被拒绝。
 		//    具体细节只写进日志，不把上游响应体透传给调用方。
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			logger.Error("上游鉴权失败，请检查 SPARK_UPSTREAM_API_KEY",
+			logger.Error("上游鉴权失败，请检查数据库 upstreams.api_key",
 				"upstream_status", resp.StatusCode,
 				"path", r.URL.Path,
 			)
@@ -138,7 +150,7 @@ func handleChatCompletions(modelRouter *router.Router, baseLogger *slog.Logger) 
 			return
 		}
 
-		// 5. 根据 Content-Type 选择流式或非流式转发，并提取上游返回的 token 用量。
+		// 6. 根据 Content-Type 选择流式或非流式转发，并提取上游返回的 token 用量。
 		//    用量只写入请求日志（后续可以扩展为落库/计费），不修改返回给调用方的响应体。
 		streaming := strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 		if streaming {
@@ -194,6 +206,32 @@ func handleChatCompletions(modelRouter *router.Router, baseLogger *slog.Logger) 
 			logger.Error("写出上游响应失败", "error", err, "path", r.URL.Path)
 		}
 	}
+}
+
+// rewriteRequestBodyModel 把请求体中的 model 字段替换为实际发往上游的模型名。
+//
+// 只修改 model，messages、stream、thinking、tools 等其他字段（包括未知字段）原样保留。
+// 使用 map[string]json.RawMessage 而不是泛型 map，避免数字精度或嵌套结构被改变。
+func rewriteRequestBodyModel(body []byte, upstreamModel string) ([]byte, error) {
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("解析请求体: %w", err)
+	}
+	if payload == nil {
+		return nil, errors.New("请求体必须是 JSON 对象")
+	}
+
+	encodedModel, err := json.Marshal(upstreamModel)
+	if err != nil {
+		return nil, fmt.Errorf("编码上游模型名: %w", err)
+	}
+	payload["model"] = encodedModel
+
+	rewritten, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("重新编码请求体: %w", err)
+	}
+	return rewritten, nil
 }
 
 // proxySSEBody 把上游 SSE 响应体复制给调用方，每写一块就调用 Flush，

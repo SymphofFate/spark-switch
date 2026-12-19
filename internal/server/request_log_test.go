@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/SymphofFate/spark-switch/internal/auth"
-	"github.com/SymphofFate/spark-switch/internal/provider"
 	"github.com/SymphofFate/spark-switch/internal/router"
 	"github.com/SymphofFate/spark-switch/internal/store"
 )
@@ -37,6 +36,21 @@ func (p *logTestProvider) ChatCompletions(_ context.Context, _ []byte) (*http.Re
 		Header:     header,
 		Body:       io.NopCloser(strings.NewReader(p.body)),
 	}, nil
+}
+
+func newLogTestRouter(t *testing.T, p *logTestProvider) *router.Router {
+	t.Helper()
+
+	r, err := router.New(map[string]router.Target{
+		"deepseek-flash": {
+			Provider:      p,
+			UpstreamModel: "deepseek-flash",
+		},
+	})
+	if err != nil {
+		t.Fatalf("创建测试模型路由器失败: %v", err)
+	}
+	return r
 }
 
 func TestRequestIDHeader(t *testing.T) {
@@ -100,19 +114,11 @@ func TestRequestLogContainsModelAndUsage(t *testing.T) {
 			var logBuf bytes.Buffer
 			logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 
-			modelRouter, err := router.New(
-				map[string]string{"deepseek-flash": "test"},
-				map[string]provider.ChatProvider{
-					"test": &logTestProvider{
-						statusCode:  http.StatusOK,
-						contentType: tc.contentType,
-						body:        tc.responseBody,
-					},
-				},
-			)
-			if err != nil {
-				t.Fatalf("创建测试模型路由器失败: %v", err)
-			}
+			modelRouter := newLogTestRouter(t, &logTestProvider{
+				statusCode:  http.StatusOK,
+				contentType: tc.contentType,
+				body:        tc.responseBody,
+			})
 
 			handler := newTestHandler(logger, auth.New(testClientAPIKey), modelRouter)
 			requestBody := `{"model":"deepseek-flash","messages":[{"role":"user","content":"` + secretPrompt + `"}]}`
@@ -220,19 +226,11 @@ func TestRequestLogPersistence(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			modelRouter, err := router.New(
-				map[string]string{"deepseek-flash": "test"},
-				map[string]provider.ChatProvider{
-					"test": &logTestProvider{
-						statusCode:  http.StatusOK,
-						contentType: tc.contentType,
-						body:        tc.responseBody,
-					},
-				},
-			)
-			if err != nil {
-				t.Fatalf("创建测试模型路由器失败: %v", err)
-			}
+			modelRouter := newLogTestRouter(t, &logTestProvider{
+				statusCode:  http.StatusOK,
+				contentType: tc.contentType,
+				body:        tc.responseBody,
+			})
 
 			writer := &recordingRequestLogWriter{}
 			handler := newTestHandlerWithLogs(discardLogger(), auth.New(testClientAPIKey), modelRouter, writer)
@@ -297,19 +295,11 @@ func TestNonChatRequestsAreNotPersisted(t *testing.T) {
 func TestRequestLogPersistenceFailureDoesNotAffectResponse(t *testing.T) {
 	const responseBody = `{"id":"resp-1","usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}`
 
-	modelRouter, err := router.New(
-		map[string]string{"deepseek-flash": "test"},
-		map[string]provider.ChatProvider{
-			"test": &logTestProvider{
-				statusCode:  http.StatusOK,
-				contentType: "application/json",
-				body:        responseBody,
-			},
-		},
-	)
-	if err != nil {
-		t.Fatalf("创建测试模型路由器失败: %v", err)
-	}
+	modelRouter := newLogTestRouter(t, &logTestProvider{
+		statusCode:  http.StatusOK,
+		contentType: "application/json",
+		body:        responseBody,
+	})
 
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))

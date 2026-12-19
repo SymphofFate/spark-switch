@@ -2,7 +2,7 @@
 
 一个用 Go 从零实现的 AI 中转站（AI API 网关）。目标是把多个上游模型服务的请求统一成一套 API，并逐步支持渠道路由、计费、限流与可观测性。
 
-当前进度：**MySQL 配置驱动的聊天代理 + 管理接口 + 请求级观测**。已完成 M0 工程骨架（配置、日志、健康检查、优雅退出、API Key 鉴权），接入 DeepSeek 的 OpenAI 兼容接口，实现 `POST /v1/chat/completions` 的非流式转发与 SSE 流式转发；上游 AI 服务（`base_url`、`api_key`、`protocol`）和模型路由统一保存在本地 MySQL 的 `switch` 数据库，可通过独立的 `/admin/...` 管理接口增删改查并在运行时热加载，无需重启；请求日志与 token 用量写入数据库，日志表已预留 `user_id` 和 `model_code` 字段。
+当前进度：**MySQL 配置驱动的聊天代理 + 模型别名映射 + 管理接口 + 请求级观测**。已完成 M0 工程骨架（配置、日志、健康检查、优雅退出、API Key 鉴权），接入 DeepSeek 的 OpenAI 兼容接口，实现 `POST /v1/chat/completions` 的非流式转发与 SSE 流式转发；上游 AI 服务（`base_url`、`api_key`、`protocol`）和模型路由统一保存在本地 MySQL 的 `switch` 数据库，模型支持 `model_code` → `upstream_model` 的别名映射（多个展示模型名可指向同一个上游模型）；可通过独立的 `/admin/...` 管理接口增删改查并在运行时热加载，无需重启；请求日志与 token 用量写入数据库，日志表已预留 `user_id` 和 `model_code` 字段。
 
 > 前端接口文档（Swagger 风格 Markdown，不依赖 Swagger UI/swag）：[docs/swagger.md](docs/swagger.md)
 
@@ -19,7 +19,7 @@
 │   ├── logging/             # 结构化日志（log/slog）的创建
 │   ├── server/              # HTTP 路由、鉴权中间件、聊天代理与管理接口 handler
 │   ├── aiconfig/            # 从数据库构建 provider 与 Router，并支持运行时热重载
-│   ├── router/              # 可热替换的“模型名 -> 上游实现”路由表
+│   ├── router/              # 可热替换的“模型代号 -> 上游实现 + 上游模型名”路由表
 │   ├── provider/            # ChatProvider 接口与 DeepSeek/OpenAI 兼容实现
 │   ├── usage/               # 从上游 JSON/SSE 响应中提取 token 用量
 │   └── store/               # MySQL 存储（AI 配置、请求日志/用量、内嵌迁移）
@@ -184,7 +184,7 @@ SPARK_MYSQL_DSN=user:password@tcp(127.0.0.1:3306)/switch?charset=utf8mb4&parseTi
 内嵌迁移会创建/更新以下表（迁移记录在 `schema_migrations`）：
 
 - `upstreams`：上游 AI 服务，包含 `id`、`name`（唯一）、`protocol`、`base_url`、`api_key`、`enabled`、`created_at`、`updated_at`；
-- `ai_models`：模型路由，包含 `id`、`model_code`（唯一）、`upstream_id`（外键到 `upstreams.id`）、`enabled`、`created_at`、`updated_at`；
+- `ai_models`：模型路由，包含 `id`、`model_code`（唯一，客户端展示/请求模型代号）、`upstream_model`（实际发给上游的模型名）、`upstream_id`（外键到 `upstreams.id`）、`enabled`、`created_at`、`updated_at`；
 - `request_logs`：请求日志与 token 用量，包含 `id`、`user_id`（预留，当前为 NULL）、`request_id`（唯一）、`model_code`、`status_code`、`duration_ms`、`usage_found`、`prompt_tokens`、`completion_tokens`、`total_tokens`、`cached_tokens`、`reasoning_tokens`、`created_at`。
 
 ### 配置上游和模型
@@ -196,18 +196,23 @@ SPARK_MYSQL_DSN=user:password@tcp(127.0.0.1:3306)/switch?charset=utf8mb4&parseTi
 INSERT INTO upstreams (name, protocol, base_url, api_key, enabled)
 VALUES ('deepseek', 'openai', 'https://api.deepseek.com', 'sk-你的DeepSeekAPIKey', 1);
 
--- 把模型代号路由到该上游
-INSERT INTO ai_models (model_code, upstream_id, enabled)
-SELECT 'deepseek-flash', id, 1 FROM upstreams WHERE name = 'deepseek';
+-- 把模型代号路由到该上游；upstream_model 是实际发给上游的模型名
+INSERT INTO ai_models (model_code, upstream_model, upstream_id, enabled)
+SELECT 'deepseek-flash', 'deepseek-flash', id, 1 FROM upstreams WHERE name = 'deepseek';
 
-INSERT INTO ai_models (model_code, upstream_id, enabled)
-SELECT 'deepseek-v4-pro', id, 1 FROM upstreams WHERE name = 'deepseek';
+INSERT INTO ai_models (model_code, upstream_model, upstream_id, enabled)
+SELECT 'deepseek-v4-pro', 'deepseek-v4-pro', id, 1 FROM upstreams WHERE name = 'deepseek';
+
+-- 同一个上游模型可以配置多个展示/路由模型代号（例如优惠模型名）
+INSERT INTO ai_models (model_code, upstream_model, upstream_id, enabled)
+SELECT 'deepseek-flash-promo', 'deepseek-flash', id, 1 FROM upstreams WHERE name = 'deepseek';
 ```
 
 说明：
 
-- `model_code` 是客户端请求体里的 `model` 代号，也是当前发往上游的模型名；暂不做别名重写；
-- 如果某个启用的模型引用了未启用的上游，启动时的路由构建会失败；
+- `model_code` 是客户端请求体里的 `model` 代号；`upstream_model` 是实际发给上游的模型名；转发前网关只改写请求体的 `model` 字段，`messages`、`stream` 等字段不变；
+- 多个 `model_code` 可以指向同一个 `upstream_model`，适合做优惠模型别名；未配置 `upstream_model` 的历史数据会在迁移时自动回填为 `model_code`；
+- 如果某个启用的模型引用了未启用的上游，或者 `upstream_model` 为空，启动或重载时的路由构建会失败；
 - 推荐通过管理接口修改上游 Key，写库后立即热加载；直接修改数据库不会自动通知服务，需要重启后生效；
 - 上游 API Key 当前以明文保存在数据库中，仅用于本地开发；生产环境应加密存储或者由密钥管理系统注入。
 
@@ -232,7 +237,7 @@ LIMIT 20;
 实现说明：
 
 - 当前使用 `database/sql` + `github.com/go-sql-driver/mysql`，没有引入 ORM；
-- 迁移文件位于 `internal/store/migrations/`（`0001_create_request_logs.sql`、`0002_create_upstreams.sql`、`0003_create_ai_models.sql`、`0004_alter_request_logs_user_and_model_code.sql`）；
+- 迁移文件位于 `internal/store/migrations/`（`0001_create_request_logs.sql`、`0002_create_upstreams.sql`、`0003_create_ai_models.sql`、`0004_alter_request_logs_user_and_model_code.sql`、`0005_add_ai_models_upstream_model.sql`、`0006_backfill_ai_models_upstream_model.sql`）；
 - 本地开发使用 root 账号只是为了方便，生产环境应使用最小权限的专用账号，并把 DSN 放进 Secret 管理。
 
 
@@ -289,7 +294,7 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/upstreams `
 用 `GET /admin/upstreams` 拿到上游 `id` 后：
 
 ```powershell
-$body = '{"model_code":"deepseek-flash","upstream_id":1,"enabled":true}'
+$body = '{"model_code":"deepseek-flash","upstream_model":"deepseek-flash","upstream_id":1,"enabled":true}'
 $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
   -H "Authorization: Bearer $adminKey" `
   -H "Content-Type: application/json" `
@@ -299,12 +304,14 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
 响应示例：
 
 ```json
-{"id":1,"model_code":"deepseek-flash","upstream_id":1,"enabled":true}
+{"id":1,"model_code":"deepseek-flash","upstream_model":"deepseek-flash","upstream_id":1,"enabled":true}
 ```
 
-- `model_code` 必须唯一，它是客户端请求体里的 `model`，也是当前发往上游的模型名；
+- `model_code` 必须唯一，它是客户端请求体里的 `model` 代号，也是日志里记录的模型代号；
+- `upstream_model` 是实际发给上游的模型名；不传时默认等于 `model_code`；
+- 多个 `model_code` 可以指向同一个 `upstream_model`，例如 `gpt-4o-mini-promo` 和 `gpt-4o-mini` 都映射到上游模型 `gpt-4o-mini`；
 - `upstream_id` 必须指向存在的上游；启用的模型必须挂在启用的上游上；
-- 创建成功后可以立即调用 `POST /v1/chat/completions` 使用该模型。
+- 创建成功后可以立即调用 `POST /v1/chat/completions` 使用该模型；网关会把请求体的 `model` 改写为 `upstream_model` 后再发给上游。
 
 ### 修改、启用/禁用与删除
 
@@ -317,12 +324,17 @@ $body | curl.exe -sS -X PATCH http://localhost:8080/admin/upstreams/1 -H "Author
 $body = '{"enabled":false}'
 $body | curl.exe -sS -X PATCH http://localhost:8080/admin/models/1 -H "Authorization: Bearer $adminKey" -H "Content-Type: application/json" --data-binary "@-"
 
+# 修改上游模型名映射（不传 upstream_model 时保留原值）
+$body = '{"upstream_model":"gpt-4o"}'
+$body | curl.exe -sS -X PATCH http://localhost:8080/admin/models/1 -H "Authorization: Bearer $adminKey" -H "Content-Type: application/json" --data-binary "@-"
+
 # 删除（先删模型，再删上游）
 curl.exe -sS -X DELETE http://localhost:8080/admin/models/1 -H "Authorization: Bearer $adminKey"
 curl.exe -sS -X DELETE http://localhost:8080/admin/upstreams/1 -H "Authorization: Bearer $adminKey"
 ```
 
-- `PATCH` 至少传一个字段；`api_key` 不允许改成空字符串；
+- `PATCH` 至少传一个字段；`api_key` 和 `upstream_model` 都不允许改成空字符串；
+- 修改 `model_code` 会让旧展示代号立即失效，修改 `upstream_model` 会改变实际发往上游的模型名；
 - 上游下仍有启用的模型时不能禁用上游；仍有任何模型（包括禁用）引用时不能删除上游；两种情况都返回 409，需要先处理这些模型；
 - 禁用模型后立即从路由表移除，对应请求返回 400 `unsupported model`；重新启用后立即恢复；
 - 管理接口不返回上游 `api_key`；要看是否已配置只能看 `has_api_key`；
@@ -382,7 +394,7 @@ curl.exe -i -H "Authorization: Bearer h0B1AXN34yUmK4xr" http://localhost:8080/v1
 
 聊天代理使用 OpenAI Chat Completions 兼容协议。上游配置来自 MySQL（`upstreams` / `ai_models`），启动时由 `aiconfig.Manager` 加载并构建 provider 与 Router；管理接口修改配置后会触发热重载，无需重启。环境变量不再配置上游 URL、Key 或模型路由。DeepSeek 的接口说明见 [DeepSeek API 文档](https://api-docs.deepseek.com/zh-cn/)。
 
-客户端请求体必须包含 `model`（模型代号），例如当前官方文档中的 `deepseek-flash`、`deepseek-v4-pro`（以官方文档为准）。网关在 `ai_models` 中查找启用且匹配的记录，再把请求转发到对应上游的：
+客户端请求体必须包含 `model`（展示模型代号），例如 `deepseek-flash` 或你自定义的优惠模型代号。网关在 `ai_models` 中查找启用且匹配的 `model_code`，并在转发前把请求体的 `model` 改写为该记录的 `upstream_model`（两者相同时不改写），再转发到对应上游的：
 
 ```text
 {upstream.base_url}/chat/completions
@@ -393,8 +405,19 @@ curl.exe -i -H "Authorization: Bearer h0B1AXN34yUmK4xr" http://localhost:8080/v1
 - 请求体必须包含非空的 `model`；缺少时返回 400 `model is required`；
 - `model` 必须匹配某个启用的 `ai_models.model_code`；没有配置路由时返回 400 `unsupported model: <model>`，不会向任何上游发请求；
 - 一个模型通过 `upstream_id` 关联一个上游，同一个上游可以挂多个模型；上游由 `upstreams` 表中的 `protocol`、`base_url`、`api_key` 描述；
-- 启动时和管理接口触发重载时都会校验配置：上游必须提供 `name`、`protocol`、`base_url`、`api_key`，模型引用的上游必须已启用；启动时校验失败会直接退出，运行时重载失败则保留旧路由；
-- 当前路由不会改写请求里的模型名，也不会做“对外别名 → 上游模型名”的映射；`model_code` 原样传给上游。
+- `model_code` 是客户端请求和日志使用的模型代号，`upstream_model` 是实际发往上游的模型名；转发前只改写请求体的 `model` 字段，`messages`、`stream`、`thinking` 等其他字段保持不变；
+- 多个不同的 `model_code` 可以映射到同一个 `upstream_model`，因此可以为同一个上游模型配置多个优惠/展示模型代号；
+- 启动时和管理接口触发重载时都会校验配置：上游必须提供 `name`、`protocol`、`base_url`、`api_key`，模型必须提供 `upstream_model` 且引用的上游必须已启用；启动时校验失败会直接退出，运行时重载失败则保留旧路由。
+
+例如：
+
+```text
+客户端请求 model:           gpt-4o-mini-promo
+ai_models.model_code:       gpt-4o-mini-promo
+ai_models.upstream_model:   gpt-4o-mini
+实际发往上游的 model:        gpt-4o-mini
+request_logs.model_code:    gpt-4o-mini-promo
+```
 
 上游服务的统一接口定义在 [internal/provider/provider.go](internal/provider/provider.go)：
 
@@ -404,9 +427,9 @@ type ChatProvider interface {
 }
 ```
 
-`provider.Client` 实现了这个接口（OpenAI 兼容协议），聊天 handler 只依赖 `router.Router` 返回的 `provider.ChatProvider`。后续接入其他模型时：
+`provider.Client` 实现了这个接口（OpenAI 兼容协议），聊天 handler 只依赖 `router.Target` 中的 `Provider`。后续接入其他模型时：
 
-1. 如果仍是 OpenAI 兼容协议：通过管理接口或 SQL 在 `upstreams` 表新增一条 `protocol='openai'` 的记录，再在 `ai_models` 中配置模型代号，无需改代码；
+1. 如果仍是 OpenAI 兼容协议：通过管理接口或 SQL 在 `upstreams` 表新增一条 `protocol='openai'` 的记录，再在 `ai_models` 中配置 `model_code` 和 `upstream_model`，无需改代码；
 2. 如果是 Anthropic/Gemini 等非 OpenAI 协议：实现一个新的 `provider.ChatProvider` 类型，并在 `internal/aiconfig/manager.go` 构建 provider 的 `switch upstream.Protocol` 中增加对应分支；之后同样通过数据库配置启用；
 3. `router.Router` 与聊天 handler 的接口保持不变。
 
@@ -436,8 +459,8 @@ $body | curl.exe -N -sS -X POST http://localhost:8080/v1/chat/completions `
 
 ### 当前实现的行为与边界
 
-- **请求**：读取完整 JSON 请求体（上限 10 MiB），空请求、非法 JSON 或缺少 `model` 返回 400；按 `model` 选择上游后，messages、stream、thinking 等字段原样透传给上游，由上游校验。
-- **模型路由**：请求体中的 `model` 必须匹配数据库中启用状态的 `ai_models.model_code`；网关按 `upstream_id` 把模型路由到 `upstreams` 中的上游实现，未配置的模型返回 400，不会请求任何上游。
+- **请求**：读取完整 JSON 请求体（上限 10 MiB），空请求、非法 JSON 或缺少 `model` 返回 400；按 `model` 匹配 `model_code` 后，把请求体的 `model` 改写为 `upstream_model`（相同时不改写），messages、stream、thinking 等其他字段原样透传给上游，由上游校验。
+- **模型路由**：请求体中的 `model` 必须匹配数据库中启用状态的 `ai_models.model_code`；网关按 `upstream_id` 把模型路由到 `upstreams` 中的上游实现，并把请求体的 `model` 替换为 `upstream_model`，未配置的模型返回 400，不会请求任何上游。
 - **鉴权**：调用方必须携带自己的 `Authorization: Bearer <SPARK_API_KEY>`；转发到上游时会替换为对应 `upstreams.api_key` 的 `Authorization: Bearer <上游 Key>`，客户端的 Authorization 不会被转发。
 - **响应头**：过滤 `Connection`、`Transfer-Encoding` 等逐跳头和 `Content-Length`，其余上游响应头（如 `Content-Type`、`Retry-After`）透传。
 - **错误映射**：
@@ -447,7 +470,7 @@ $body | curl.exe -N -sS -X POST http://localhost:8080/v1/chat/completions `
   - 上游其他状态（如 400、429、5xx）：状态码和响应体原样透传。
 - **超时与取消**：上游 HTTP Client 不设置会掐断 SSE 的总超时，只设置拨号、TLS、响应头超时；调用方的 `context` 会传递到上游请求，客户端断开时上游请求随之取消。
 - **日志**：不记录请求体（可能包含用户提示词）、响应体和上游 API Key；访问日志记录 request_id、方法、路径、状态码、耗时、model_code 与 token 用量，详见“日志”章节。
-- **尚未实现**：模型别名/上游模型名改写、多上游权重与优先级调度、重试/故障转移、用户体系、用量统计与费用计算；这些在后续 M2/M3 中实现。
+- **尚未实现**：多上游权重与优先级调度、重试/故障转移、用户体系、基于模型代号的优惠定价/费用计算、用量统计；这些在后续 M2/M3 中实现。
 
 实现位置：上游接口在 `internal/provider/provider.go`，OpenAI 兼容客户端在 `internal/provider/client.go`，模型路由在 `internal/router/router.go`，AI 配置构建与热重载在 `internal/aiconfig/manager.go`，token 用量解析在 `internal/usage/usage.go`，MySQL 存储与管理 CRUD 在 `internal/store/`（`store.go`、`ai_config.go`、`admin.go`、`migrate.go`），聊天代理 handler 在 `internal/server/chat.go`，管理接口在 `internal/server/admin.go`，鉴权在 `internal/server/auth.go`，HTTP 路由注册在 `internal/server/server.go`。
 
@@ -480,8 +503,7 @@ go test -race ./...   # 需要 C 编译器（mingw-w64），没有时可先跳�
 ## 下一步（M2）
 
 1. 为多个上游增加权重、优先级与健康检查；
-2. 模型别名映射（对外模型名 → 上游真实模型名）；
-3. 管理接口接入用户权限与审计日志，并将上游 API Key 加密存储；
-4. 在尚未向客户端写出任何字节之前做有限重试与失败转移；
-5. 基于 `request_logs` 增加用量查询、费用计算与按用户/模型的统计（不记录提示词正文）；
-6. 增加更完整的可观测性指标（如 Prometheus）。
+2. 管理接口接入用户权限与审计日志，并将上游 API Key 加密存储；
+3. 在尚未向客户端写出任何字节之前做有限重试与失败转移；
+4. 基于 `model_code` 实现优惠定价/费用计算，并基于 `request_logs` 增加用量查询与按用户/模型的统计（不记录提示词正文）；
+5. 增加更完整的可观测性指标（如 Prometheus）。

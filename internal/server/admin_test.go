@@ -163,7 +163,7 @@ func (f *fakeReloader) Reload(context.Context) error {
 func newAdminTestHandler(t *testing.T, adminStore AdminStore, reloader ConfigReloader) http.Handler {
 	t.Helper()
 
-	modelRouter, err := router.New(nil, nil)
+	modelRouter, err := router.New(nil)
 	if err != nil {
 		t.Fatalf("创建空 Router 失败: %v", err)
 	}
@@ -258,6 +258,12 @@ func TestAdminUpstreamAndModelLifecycle(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), `"model_code":"deepseek-flash"`) {
 		t.Fatalf("创建模型响应缺少 model_code: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"upstream_model":"deepseek-flash"`) {
+		t.Fatalf("创建模型响应缺少 upstream_model 默认值: %s", rec.Body.String())
+	}
+	if got := adminStore.models[1].UpstreamModel; got != "deepseek-flash" {
+		t.Fatalf("未传 upstream_model 时应默认等于 model_code，实际 = %q", got)
 	}
 	if reloader.calls != 2 {
 		t.Fatalf("创建模型后 Reload 调用次数 = %d，期望 2", reloader.calls)
@@ -445,5 +451,64 @@ func TestAdminReloadFailureReturnsServerError(t *testing.T) {
 	}
 	if len(adminStore.upstreams) != 1 {
 		t.Fatal("数据库记录应已写入，即使 Reload 失败")
+	}
+}
+
+func TestAdminModelUpstreamModelMapping(t *testing.T) {
+	adminStore := newFakeAdminStore()
+	adminStore.addUpstream(store.AIUpstream{
+		Name:     "openai",
+		Protocol: "openai",
+		BaseURL:  "https://api.openai.com/v1",
+		APIKey:   "secret",
+		Enabled:  true,
+	})
+	reloader := &fakeReloader{}
+	handler := newAdminTestHandler(t, adminStore, reloader)
+
+	// 显式配置客户端模型代号到上游模型名的映射。
+	rec := doAdminRequest(t, handler, http.MethodPost, "/admin/models", testAdminAPIKey,
+		`{"model_code":"promo-gpt","upstream_model":"gpt-4o-mini","upstream_id":1}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("创建映射模型状态码 = %d，期望 201，响应体: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"upstream_model":"gpt-4o-mini"`) {
+		t.Fatalf("创建响应缺少 upstream_model: %s", rec.Body.String())
+	}
+	if got := adminStore.models[1].UpstreamModel; got != "gpt-4o-mini" {
+		t.Fatalf("保存的 upstream_model = %q，期望 gpt-4o-mini", got)
+	}
+
+	// 同一个上游模型可以被多个客户端模型代号复用。
+	rec = doAdminRequest(t, handler, http.MethodPost, "/admin/models", testAdminAPIKey,
+		`{"model_code":"promo-gpt-2","upstream_model":"gpt-4o-mini","upstream_id":1}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("复用上游模型创建状态码 = %d，期望 201，响应体: %s", rec.Code, rec.Body.String())
+	}
+
+	// PATCH 可以单独修改 upstream_model。
+	rec = doAdminRequest(t, handler, http.MethodPatch, "/admin/models/1", testAdminAPIKey,
+		`{"upstream_model":"gpt-4o"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("更新 upstream_model 状态码 = %d，期望 200，响应体: %s", rec.Code, rec.Body.String())
+	}
+	if got := adminStore.models[1].UpstreamModel; got != "gpt-4o" {
+		t.Fatalf("更新后的 upstream_model = %q，期望 gpt-4o", got)
+	}
+
+	// 更新时不允许把 upstream_model 改成空白；不传才表示保留原值。
+	rec = doAdminRequest(t, handler, http.MethodPatch, "/admin/models/1", testAdminAPIKey,
+		`{"upstream_model":"   "}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("空 upstream_model 状态码 = %d，期望 400，响应体: %s", rec.Code, rec.Body.String())
+	}
+	if got := adminStore.models[1].UpstreamModel; got != "gpt-4o" {
+		t.Fatalf("校验失败不应修改 upstream_model，实际 = %q", got)
+	}
+
+	// 列表响应包含映射字段。
+	rec = doAdminRequest(t, handler, http.MethodGet, "/admin/models", testAdminAPIKey, "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"upstream_model":"gpt-4o-mini"`) {
+		t.Fatalf("模型列表响应缺少 upstream_model: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 }

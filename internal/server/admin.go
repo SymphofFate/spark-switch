@@ -75,10 +75,11 @@ type upstreamResponse struct {
 }
 
 type modelResponse struct {
-	ID         uint64 `json:"id"`
-	ModelCode  string `json:"model_code"`
-	UpstreamID uint64 `json:"upstream_id"`
-	Enabled    bool   `json:"enabled"`
+	ID            uint64 `json:"id"`
+	ModelCode     string `json:"model_code"`
+	UpstreamModel string `json:"upstream_model"`
+	UpstreamID    uint64 `json:"upstream_id"`
+	Enabled       bool   `json:"enabled"`
 }
 
 func toUpstreamResponse(upstream store.AIUpstream) upstreamResponse {
@@ -94,10 +95,11 @@ func toUpstreamResponse(upstream store.AIUpstream) upstreamResponse {
 
 func toModelResponse(model store.AIModel) modelResponse {
 	return modelResponse{
-		ID:         model.ID,
-		ModelCode:  model.ModelCode,
-		UpstreamID: model.UpstreamID,
-		Enabled:    model.Enabled,
+		ID:            model.ID,
+		ModelCode:     model.ModelCode,
+		UpstreamModel: model.UpstreamModel,
+		UpstreamID:    model.UpstreamID,
+		Enabled:       model.Enabled,
 	}
 }
 
@@ -382,9 +384,10 @@ func (h *adminHandler) listModels(w http.ResponseWriter, r *http.Request) {
 }
 
 type createModelRequest struct {
-	ModelCode  string `json:"model_code"`
-	UpstreamID uint64 `json:"upstream_id"`
-	Enabled    *bool  `json:"enabled"`
+	ModelCode     string `json:"model_code"`
+	UpstreamModel string `json:"upstream_model"`
+	UpstreamID    uint64 `json:"upstream_id"`
+	Enabled       *bool  `json:"enabled"`
 }
 
 func (h *adminHandler) createModel(w http.ResponseWriter, r *http.Request) {
@@ -397,6 +400,11 @@ func (h *adminHandler) createModel(w http.ResponseWriter, r *http.Request) {
 	if modelCode == "" {
 		writeJSONError(w, http.StatusBadRequest, "model_code is required")
 		return
+	}
+	// 未指定 upstream_model 时默认与 model_code 相同，保持旧客户端的行为。
+	upstreamModel := strings.TrimSpace(req.UpstreamModel)
+	if upstreamModel == "" {
+		upstreamModel = modelCode
 	}
 	if req.UpstreamID == 0 {
 		writeJSONError(w, http.StatusBadRequest, "upstream_id is required")
@@ -422,9 +430,10 @@ func (h *adminHandler) createModel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	entry := store.AIModel{
-		ModelCode:  modelCode,
-		UpstreamID: req.UpstreamID,
-		Enabled:    enabled,
+		ModelCode:     modelCode,
+		UpstreamModel: upstreamModel,
+		UpstreamID:    req.UpstreamID,
+		Enabled:       enabled,
 	}
 	id, err := h.store.CreateModel(r.Context(), entry)
 	if err != nil {
@@ -441,9 +450,10 @@ func (h *adminHandler) createModel(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateModelRequest struct {
-	ModelCode  *string `json:"model_code"`
-	UpstreamID *uint64 `json:"upstream_id"`
-	Enabled    *bool   `json:"enabled"`
+	ModelCode     *string `json:"model_code"`
+	UpstreamModel *string `json:"upstream_model"`
+	UpstreamID    *uint64 `json:"upstream_id"`
+	Enabled       *bool   `json:"enabled"`
 }
 
 func (h *adminHandler) updateModel(w http.ResponseWriter, r *http.Request) {
@@ -472,6 +482,15 @@ func (h *adminHandler) updateModel(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		current.ModelCode = modelCode
+		changed = true
+	}
+	if req.UpstreamModel != nil {
+		upstreamModel := strings.TrimSpace(*req.UpstreamModel)
+		if upstreamModel == "" {
+			writeJSONError(w, http.StatusBadRequest, "upstream_model must not be empty")
+			return
+		}
+		current.UpstreamModel = upstreamModel
 		changed = true
 	}
 	if req.UpstreamID != nil {

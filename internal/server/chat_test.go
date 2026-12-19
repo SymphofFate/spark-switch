@@ -32,14 +32,11 @@ func newGatewayRouter(t *testing.T, baseURL, apiKey string, models ...string) *r
 		t.Fatalf("创建测试上游客户端失败: %v", err)
 	}
 
-	routes := make(map[string]string, len(models))
+	routes := make(map[string]router.Target, len(models))
 	for _, model := range models {
-		routes[model] = "test-upstream"
+		routes[model] = router.Target{Provider: client, UpstreamModel: model}
 	}
-	r, err := router.New(
-		routes,
-		map[string]provider.ChatProvider{"test-upstream": client},
-	)
+	r, err := router.New(routes)
 	if err != nil {
 		t.Fatalf("创建测试模型路由器失败: %v", err)
 	}
@@ -88,10 +85,10 @@ func TestChatCompletionsRoutesByModel(t *testing.T) {
 	providerA := &stubChatProvider{responseBody: `{"provider":"a"}`}
 	providerB := &stubChatProvider{responseBody: `{"provider":"b"}`}
 
-	modelRouter, err := router.New(
-		map[string]string{"model-a": "provider-a", "model-b": "provider-b"},
-		map[string]provider.ChatProvider{"provider-a": providerA, "provider-b": providerB},
-	)
+	modelRouter, err := router.New(map[string]router.Target{
+		"model-a": {Provider: providerA, UpstreamModel: "model-a"},
+		"model-b": {Provider: providerB, UpstreamModel: "model-b"},
+	})
 	if err != nil {
 		t.Fatalf("创建测试模型路由器失败: %v", err)
 	}
@@ -135,10 +132,9 @@ func TestChatCompletionsRoutesByModel(t *testing.T) {
 func TestChatCompletionsRejectsUnsupportedModel(t *testing.T) {
 	providerA := &stubChatProvider{responseBody: `{}`}
 
-	modelRouter, err := router.New(
-		map[string]string{"model-a": "provider-a"},
-		map[string]provider.ChatProvider{"provider-a": providerA},
-	)
+	modelRouter, err := router.New(map[string]router.Target{
+		"model-a": {Provider: providerA, UpstreamModel: "model-a"},
+	})
 	if err != nil {
 		t.Fatalf("创建测试模型路由器失败: %v", err)
 	}
@@ -614,5 +610,52 @@ func TestChatCompletionsCancelsUpstreamOnClientDisconnect(t *testing.T) {
 	case <-upstreamStopped:
 	case <-time.After(3 * time.Second):
 		t.Fatal("客户端取消后，网关没有在预期时间内取消上游请求")
+	}
+}
+
+func TestChatCompletionsRewritesModelToUpstreamModel(t *testing.T) {
+	stub := &stubChatProvider{responseBody: `{"model":"real-model","choices":[]}`}
+	modelRouter, err := router.New(map[string]router.Target{
+		"promo-model": {Provider: stub, UpstreamModel: "real-model"},
+	})
+	if err != nil {
+		t.Fatalf("创建测试模型路由器失败: %v", err)
+	}
+
+	handler := newTestHandler(discardLogger(), auth.New(testClientAPIKey), modelRouter)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, newChatRequest(t,
+		`{"model":"promo-model","messages":[{"role":"user","content":"hi"}],"stream":false,"temperature":0.2}`))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 = %d，期望 200，响应体: %s", rec.Code, rec.Body.String())
+	}
+	if got := stub.calls.Load(); got != 1 {
+		t.Fatalf("上游调用次数 = %d，期望 1", got)
+	}
+
+	var forwarded struct {
+		Model    string `json:"model"`
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+		Stream      bool    `json:"stream"`
+		Temperature float64 `json:"temperature"`
+	}
+	if err := json.Unmarshal([]byte(stub.lastRequestBody()), &forwarded); err != nil {
+		t.Fatalf("转发给上游的请求体不是合法 JSON: %v", err)
+	}
+	if forwarded.Model != "real-model" {
+		t.Fatalf("转发给上游的 model = %q，期望 real-model", forwarded.Model)
+	}
+	if len(forwarded.Messages) != 1 || forwarded.Messages[0].Content != "hi" {
+		t.Fatalf("messages 未被正确保留: %+v", forwarded.Messages)
+	}
+	if forwarded.Stream || forwarded.Temperature != 0.2 {
+		t.Fatalf("其他请求字段未被正确保留: stream=%v temperature=%v", forwarded.Stream, forwarded.Temperature)
+	}
+	if strings.Contains(stub.lastRequestBody(), `"model":"promo-model"`) {
+		t.Fatalf("转发请求中不应保留客户端别名: %s", stub.lastRequestBody())
 	}
 }
