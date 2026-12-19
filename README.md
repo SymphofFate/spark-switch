@@ -4,6 +4,8 @@
 
 当前进度：**MySQL 配置驱动的聊天代理 + 管理接口 + 请求级观测**。已完成 M0 工程骨架（配置、日志、健康检查、优雅退出、API Key 鉴权），接入 DeepSeek 的 OpenAI 兼容接口，实现 `POST /v1/chat/completions` 的非流式转发与 SSE 流式转发；上游 AI 服务（`base_url`、`api_key`、`protocol`）和模型路由统一保存在本地 MySQL 的 `switch` 数据库，可通过独立的 `/admin/...` 管理接口增删改查并在运行时热加载，无需重启；请求日志与 token 用量写入数据库，日志表已预留 `user_id` 和 `model_code` 字段。
 
+> 前端接口文档（Swagger 风格 Markdown，不依赖 Swagger UI/swag）：[docs/swagger.md](docs/swagger.md)
+
 ## 目录结构
 
 ```
