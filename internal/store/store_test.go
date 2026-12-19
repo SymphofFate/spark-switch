@@ -85,6 +85,26 @@ func TestEmbeddedAIConfigMigrations(t *testing.T) {
 			"UPDATE ai_models",
 			"SET upstream_model = model_code",
 		},
+		"migrations/0007_create_users.sql": {
+			"CREATE TABLE IF NOT EXISTS users",
+			"username",
+			"password_hash",
+			"display_name",
+			"role",
+			"enabled",
+			"UNIQUE KEY uk_users_username",
+		},
+		"migrations/0008_add_request_logs_user_fk.sql": {
+			"ALTER TABLE request_logs",
+			"FOREIGN KEY",
+			"REFERENCES users",
+			"ON DELETE SET NULL",
+		},
+		"migrations/0009_use_email_for_users.sql": {
+			"ALTER TABLE users",
+			"CHANGE COLUMN username email",
+			"RENAME INDEX uk_users_username TO uk_users_email",
+		},
 	}
 
 	for path, wants := range checks {

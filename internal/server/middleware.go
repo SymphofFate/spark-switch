@@ -108,6 +108,11 @@ func accessLog(logger *slog.Logger, requestLogs store.RequestLogWriter) func(htt
 				"duration_ms", durationMS,
 				"remote_addr", r.RemoteAddr,
 			}
+			// 鉴权通过后中间件会写入 UserID；未鉴权请求（如 /healthz）不输出该字段。
+			// 只记录用户主键，不记录 Token、用户名或密码。
+			if state.UserID != 0 {
+				attrs = append(attrs, "user_id", state.UserID)
+			}
 
 			// 只有聊天 handler 会写入 ModelCode；非聊天接口（如 /healthz）不输出模型和用量字段。
 			if state.ModelCode != "" {
@@ -129,8 +134,16 @@ func accessLog(logger *slog.Logger, requestLogs store.RequestLogWriter) func(htt
 			// 持久化只针对聊天请求，并且在响应写出之后执行：
 			// 数据库写入失败或变慢不会修改已经返回给客户端的模型响应，只会额外记录一条错误日志。
 			if requestLogs != nil && state.ModelCode != "" {
+				// 没有用户上下文时（理论上不会发生，因为聊天接口需要登录）保持 nil，
+				// 与 request_logs.user_id 的可空定义一致。
+				var userID *uint64
+				if state.UserID != 0 {
+					id := state.UserID
+					userID = &id
+				}
 				entry := store.RequestLog{
 					RequestID:        state.RequestID,
+					UserID:           userID,
 					ModelCode:        state.ModelCode,
 					StatusCode:       status,
 					DurationMS:       durationMS,

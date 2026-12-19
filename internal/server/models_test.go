@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/SymphofFate/spark-switch/internal/auth"
 	"github.com/SymphofFate/spark-switch/internal/store"
 )
 
@@ -44,13 +43,13 @@ func TestAvailableModelsGroupedByUpstream(t *testing.T) {
 	adminStore.nextModelID = 5
 
 	handler := NewHandler(Dependencies{
-		Logger:        discardLogger(),
-		Authenticator: auth.New(testClientAPIKey),
-		ModelRouter:   newTestRouter(t),
-		AdminStore:    adminStore,
+		Logger:      discardLogger(),
+		AuthService: newTestAuthService(t),
+		ModelRouter: newTestRouter(t),
+		AdminStore:  adminStore,
 	})
 
-	// 没有客户端 Key 不能访问。
+	// 没有登录 Token 不能访问。
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
 	if rec.Code != http.StatusUnauthorized {
@@ -58,7 +57,7 @@ func TestAvailableModelsGroupedByUpstream(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
-	req.Header.Set("Authorization", "Bearer "+testClientAPIKey)
+	req.Header.Set("Authorization", "Bearer "+testClientToken)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
@@ -104,13 +103,13 @@ func TestAvailableModelsEmpty(t *testing.T) {
 	})
 
 	handler := NewHandler(Dependencies{
-		Logger:        discardLogger(),
-		Authenticator: auth.New(testClientAPIKey),
-		ModelRouter:   newTestRouter(t),
-		AdminStore:    adminStore,
+		Logger:      discardLogger(),
+		AuthService: newTestAuthService(t),
+		ModelRouter: newTestRouter(t),
+		AdminStore:  adminStore,
 	})
 	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
-	req.Header.Set("Authorization", "Bearer "+testClientAPIKey)
+	req.Header.Set("Authorization", "Bearer "+testClientToken)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 

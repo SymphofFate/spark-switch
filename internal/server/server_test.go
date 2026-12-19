@@ -47,22 +47,22 @@ func newTestRouter(t *testing.T) *router.Router {
 }
 
 // newTestHandler 创建不向数据库写请求日志的测试 handler。
-func newTestHandler(logger *slog.Logger, authenticator *auth.Authenticator, modelRouter *router.Router) http.Handler {
-	return newTestHandlerWithLogs(logger, authenticator, modelRouter, nil)
+func newTestHandler(logger *slog.Logger, service *auth.Service, modelRouter *router.Router) http.Handler {
+	return newTestHandlerWithLogs(logger, service, modelRouter, nil)
 }
 
-func newTestHandlerWithLogs(logger *slog.Logger, authenticator *auth.Authenticator, modelRouter *router.Router, requestLogs store.RequestLogWriter) http.Handler {
+func newTestHandlerWithLogs(logger *slog.Logger, service *auth.Service, modelRouter *router.Router, requestLogs store.RequestLogWriter) http.Handler {
 	return NewHandler(Dependencies{
-		Logger:        logger,
-		Authenticator: authenticator,
-		ModelRouter:   modelRouter,
-		RequestLogs:   requestLogs,
+		Logger:      logger,
+		AuthService: service,
+		ModelRouter: modelRouter,
+		RequestLogs: requestLogs,
 	})
 }
 
 func TestHealthz(t *testing.T) {
-	// 健康检查不需要 API Key；这里仍然注入一个可用鉴权器，验证 /healthz 不受鉴权中间件影响。
-	handler := newTestHandler(discardLogger(), auth.New("test-key"), newTestRouter(t))
+	// 健康检查不需要 Token；这里仍然注入一个可用的鉴权服务，验证 /healthz 不受鉴权中间件影响。
+	handler := newTestHandler(discardLogger(), newTestAuthService(t), newTestRouter(t))
 
 	// httptest.NewRequest + httptest.NewRecorder 是测试 handler 的标准组合：
 	// 构造请求、记录响应，全程不占用真实端口。
@@ -88,7 +88,7 @@ func TestHealthz(t *testing.T) {
 }
 
 func TestHealthzMethodNotAllowed(t *testing.T) {
-	handler := newTestHandler(discardLogger(), auth.New("test-key"), newTestRouter(t))
+	handler := newTestHandler(discardLogger(), newTestAuthService(t), newTestRouter(t))
 
 	req := httptest.NewRequest(http.MethodPost, "/healthz", nil)
 	rec := httptest.NewRecorder()
@@ -119,9 +119,9 @@ func TestRunStopsOnContextCancel(t *testing.T) {
 		HTTPAddr:        addr,
 		ShutdownTimeout: 2 * time.Second,
 	}, Dependencies{
-		Logger:        discardLogger(),
-		Authenticator: auth.New("test-key"),
-		ModelRouter:   newTestRouter(t),
+		Logger:      discardLogger(),
+		AuthService: newTestAuthService(t),
+		ModelRouter: newTestRouter(t),
 	})
 
 	// Run 是阻塞调用，放到 goroutine 里运行，用 channel 接收它的返回值。

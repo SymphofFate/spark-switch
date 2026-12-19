@@ -162,6 +162,11 @@ func (f *fakeReloader) Reload(context.Context) error {
 
 func newAdminTestHandler(t *testing.T, adminStore AdminStore, reloader ConfigReloader) http.Handler {
 	t.Helper()
+	return newAdminTestHandlerWithAuth(t, adminStore, reloader, newTestAuthService(t))
+}
+
+func newAdminTestHandlerWithAuth(t *testing.T, adminStore AdminStore, reloader ConfigReloader, service *auth.Service) http.Handler {
+	t.Helper()
 
 	modelRouter, err := router.New(nil)
 	if err != nil {
@@ -169,7 +174,7 @@ func newAdminTestHandler(t *testing.T, adminStore AdminStore, reloader ConfigRel
 	}
 	return NewHandler(Dependencies{
 		Logger:             discardLogger(),
-		Authenticator:      auth.New("client-key"),
+		AuthService:        service,
 		AdminAuthenticator: auth.New(testAdminAPIKey),
 		ModelRouter:        modelRouter,
 		AdminStore:         adminStore,
@@ -201,8 +206,9 @@ func TestAdminRequiresSeparateKey(t *testing.T) {
 		key        string
 		wantStatus int
 	}{
-		{name: "没有 Key", key: "", wantStatus: http.StatusUnauthorized},
-		{name: "客户端 Key 不能访问管理接口", key: "client-key", wantStatus: http.StatusUnauthorized},
+		{name: "没有凭证", key: "", wantStatus: http.StatusUnauthorized},
+		{name: "无效凭证", key: "client-key", wantStatus: http.StatusUnauthorized},
+		{name: "普通用户 Token 不能访问管理接口", key: testClientToken, wantStatus: http.StatusForbidden},
 		{name: "管理 Key", key: testAdminAPIKey, wantStatus: http.StatusOK},
 	}
 	for _, tc := range cases {

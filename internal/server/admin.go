@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SymphofFate/spark-switch/internal/auth"
 	"github.com/SymphofFate/spark-switch/internal/provider"
 	"github.com/SymphofFate/spark-switch/internal/store"
 )
@@ -47,10 +48,11 @@ type adminHandler struct {
 	logger   *slog.Logger
 	store    AdminStore
 	reloader ConfigReloader
+	users    *auth.Service // 管理用户接口；为 nil 时不注册 /admin/users 路由
 }
 
-func newAdminHandler(logger *slog.Logger, adminStore AdminStore, reloader ConfigReloader) *adminHandler {
-	return &adminHandler{logger: logger, store: adminStore, reloader: reloader}
+func newAdminHandler(logger *slog.Logger, adminStore AdminStore, reloader ConfigReloader, users *auth.Service) *adminHandler {
+	return &adminHandler{logger: logger, store: adminStore, reloader: reloader, users: users}
 }
 
 func (h *adminHandler) register(mux *http.ServeMux) {
@@ -64,6 +66,10 @@ func (h *adminHandler) register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /admin/models/test", h.testModel)
 	mux.HandleFunc("PATCH /admin/models/{id}", h.updateModel)
 	mux.HandleFunc("DELETE /admin/models/{id}", h.deleteModel)
+
+	if h.users != nil {
+		h.registerUsers(mux)
+	}
 }
 
 type upstreamResponse struct {

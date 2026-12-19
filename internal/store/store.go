@@ -15,7 +15,7 @@ import (
 // 只保存请求元信息和 token 用量，不保存请求体、响应体、提示词或任何密钥。
 type RequestLog struct {
 	RequestID string
-	// UserID 预留给后续用户体系，当前没有用户表时写入 NULL。
+	// UserID 是鉴权通过后的当前登录用户主键；未鉴权或用户已被删除时为 nil（写入 NULL）。
 	UserID           *uint64
 	ModelCode        string
 	StatusCode       int
