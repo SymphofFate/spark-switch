@@ -24,8 +24,8 @@ func (h *adminHandler) writeUserError(w http.ResponseWriter, r *http.Request, ac
 		writeJSONError(w, http.StatusBadRequest, validation.Message)
 	case errors.Is(err, auth.ErrUserNotFound):
 		writeJSONError(w, http.StatusNotFound, "record not found")
-	case errors.Is(err, auth.ErrUsernameTaken):
-		writeJSONError(w, http.StatusConflict, "username already exists")
+	case errors.Is(err, auth.ErrEmailTaken):
+		writeJSONError(w, http.StatusConflict, "email already exists")
 	case errors.Is(err, auth.ErrSessionStore):
 		h.requestLogger(r).Error(action, "error", err)
 		writeJSONError(w, http.StatusServiceUnavailable, "authentication service unavailable")
@@ -50,7 +50,7 @@ func (h *adminHandler) listUsers(w http.ResponseWriter, r *http.Request) {
 }
 
 type createUserRequest struct {
-	Username    string `json:"username"`
+	Email       string `json:"email"`
 	Password    string `json:"password"`
 	DisplayName string `json:"display_name"`
 	Role        string `json:"role"`
@@ -68,7 +68,7 @@ func (h *adminHandler) createUser(w http.ResponseWriter, r *http.Request) {
 		enabled = *req.Enabled
 	}
 	user, err := h.users.CreateUser(r.Context(), auth.CreateUserInput{
-		Username:    req.Username,
+		Email:       req.Email,
 		Password:    req.Password,
 		DisplayName: req.DisplayName,
 		Role:        req.Role,
@@ -82,6 +82,7 @@ func (h *adminHandler) createUser(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateUserRequest struct {
+	Email       *string `json:"email"`
 	DisplayName *string `json:"display_name"`
 	Password    *string `json:"password"`
 	Role        *string `json:"role"`
@@ -101,6 +102,7 @@ func (h *adminHandler) updateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	user, err := h.users.UpdateUser(r.Context(), id, auth.UpdateUserInput{
+		Email:       req.Email,
 		DisplayName: req.DisplayName,
 		Password:    req.Password,
 		Role:        req.Role,

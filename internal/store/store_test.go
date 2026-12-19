@@ -100,6 +100,11 @@ func TestEmbeddedAIConfigMigrations(t *testing.T) {
 			"REFERENCES users",
 			"ON DELETE SET NULL",
 		},
+		"migrations/0009_use_email_for_users.sql": {
+			"ALTER TABLE users",
+			"CHANGE COLUMN username email",
+			"RENAME INDEX uk_users_username TO uk_users_email",
+		},
 	}
 
 	for path, wants := range checks {

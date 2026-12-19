@@ -131,7 +131,7 @@ func TestUnknownV1PathStillRequiresToken(t *testing.T) {
 
 func TestLoginTokenWorksAndLogoutInvalidatesIt(t *testing.T) {
 	env := newTestAuthEnv(t)
-	result := env.login(t, "test-user", testUserPassword)
+	result := env.login(t, testUserEmail, testUserPassword)
 	handler := newTestHandler(discardLogger(), env.service, newTestRouter(t))
 
 	// 登录接口签发的动态 Token 可以直接访问受保护接口。

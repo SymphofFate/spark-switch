@@ -16,7 +16,7 @@ func TestAdminUserLifecycle(t *testing.T) {
 
 	// 管理员账号通过管理 Key 创建；创建接口不返回密码哈希。
 	rec := doAdminRequest(t, handler, http.MethodPost, "/admin/users", testAdminAPIKey,
-		`{"username":"admin","password":"admin-password-123","display_name":"Administrator","role":"admin","enabled":true}`)
+		`{"email":"admin@example.com","password":"admin-password-123","display_name":"Administrator","role":"admin","enabled":true}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("创建管理员状态码 = %d，期望 201，响应体: %s", rec.Code, rec.Body.String())
 	}
@@ -33,7 +33,7 @@ func TestAdminUserLifecycle(t *testing.T) {
 
 	// 管理员用户登录后拿到的 Token 也可以访问管理接口。
 	rec = doAuthRequest(t, handler, http.MethodPost, "/v1/auth/login", "",
-		`{"username":"admin","password":"admin-password-123"}`)
+		`{"email":"admin@example.com","password":"admin-password-123"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("管理员登录状态码 = %d，期望 200，响应体: %s", rec.Code, rec.Body.String())
 	}
@@ -48,7 +48,7 @@ func TestAdminUserLifecycle(t *testing.T) {
 
 	// 管理员创建普通用户，未传 role/enabled 时默认 user + 启用。
 	rec = doAdminRequest(t, handler, http.MethodPost, "/admin/users", testAdminAPIKey,
-		`{"username":"bob","password":"bob-password-123"}`)
+		`{"email":"bob@example.com","password":"bob-password-123"}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("创建普通用户状态码 = %d，期望 201，响应体: %s", rec.Code, rec.Body.String())
 	}
@@ -64,7 +64,7 @@ func TestAdminUserLifecycle(t *testing.T) {
 	loginBob := func(t *testing.T, password string) loginResponse {
 		t.Helper()
 		rec := doAuthRequest(t, handler, http.MethodPost, "/v1/auth/login", "",
-			`{"username":"bob","password":"`+password+`"}`)
+			`{"email":"bob@example.com","password":"`+password+`"}`)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("bob 登录状态码 = %d，期望 200，响应体: %s", rec.Code, rec.Body.String())
 		}
@@ -87,7 +87,7 @@ func TestAdminUserLifecycle(t *testing.T) {
 		t.Fatalf("禁用后旧 Token 访问状态码 = %d，期望 401", rec.Code)
 	}
 	rec = doAuthRequest(t, handler, http.MethodPost, "/v1/auth/login", "",
-		`{"username":"bob","password":"bob-password-123"}`)
+		`{"email":"bob@example.com","password":"bob-password-123"}`)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("禁用用户登录状态码 = %d，期望 403", rec.Code)
 	}
@@ -111,7 +111,7 @@ func TestAdminUserLifecycle(t *testing.T) {
 		t.Fatalf("重置密码后旧 Token 访问状态码 = %d，期望 401", rec.Code)
 	}
 	rec = doAuthRequest(t, handler, http.MethodPost, "/v1/auth/login", "",
-		`{"username":"bob","password":"bob-password-123"}`)
+		`{"email":"bob@example.com","password":"bob-password-123"}`)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("旧密码登录状态码 = %d，期望 401", rec.Code)
 	}
@@ -143,7 +143,7 @@ func TestAdminUserLifecycle(t *testing.T) {
 		t.Fatalf("删除后旧 Token 访问状态码 = %d，期望 401", rec.Code)
 	}
 	rec = doAuthRequest(t, handler, http.MethodPost, "/v1/auth/login", "",
-		`{"username":"bob","password":"bob-new-password-456"}`)
+		`{"email":"bob@example.com","password":"bob-new-password-456"}`)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("删除后登录状态码 = %d，期望 401", rec.Code)
 	}
@@ -153,6 +153,60 @@ func TestAdminUserLifecycle(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), `"bob"`) {
 		t.Fatalf("已删除用户仍出现在列表中: %s", rec.Body.String())
+	}
+}
+
+func TestAdminUpdateUserEmail(t *testing.T) {
+	env := newTestAuthEnv(t)
+	handler := newAdminTestHandlerWithAuth(t, newFakeAdminStore(), &fakeReloader{}, env.service)
+
+	rec := doAdminRequest(t, handler, http.MethodPost, "/admin/users", testAdminAPIKey,
+		`{"email":"old@example.com","password":"password123"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("创建用户状态码 = %d，期望 201，响应体: %s", rec.Code, rec.Body.String())
+	}
+	var created userResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("创建用户响应不是合法 JSON: %v", err)
+	}
+
+	rec = doAuthRequest(t, handler, http.MethodPost, "/v1/auth/login", "",
+		`{"email":"old@example.com","password":"password123"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("旧邮箱登录状态码 = %d，期望 200，响应体: %s", rec.Code, rec.Body.String())
+	}
+	var oldLogin loginResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &oldLogin); err != nil {
+		t.Fatalf("旧邮箱登录响应不是合法 JSON: %v", err)
+	}
+
+	rec = doAdminRequest(t, handler, http.MethodPatch, "/admin/users/"+uintToString(created.ID), testAdminAPIKey,
+		`{"email":"New@Example.com"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("修改邮箱状态码 = %d，期望 200，响应体: %s", rec.Code, rec.Body.String())
+	}
+	var updated userResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("修改邮箱响应不是合法 JSON: %v", err)
+	}
+	if updated.Email != "new@example.com" {
+		t.Fatalf("更新后 email = %q，期望 new@example.com", updated.Email)
+	}
+
+	// 修改邮箱会吊销旧会话，旧邮箱也不能再登录。
+	rec = doAuthRequest(t, handler, http.MethodGet, "/v1/auth/me", oldLogin.Token, "")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("修改邮箱后旧 Token 访问状态码 = %d，期望 401", rec.Code)
+	}
+	rec = doAuthRequest(t, handler, http.MethodPost, "/v1/auth/login", "",
+		`{"email":"old@example.com","password":"password123"}`)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("旧邮箱登录状态码 = %d，期望 401", rec.Code)
+	}
+	rec = doAuthRequest(t, handler, http.MethodPost, "/v1/auth/login", "",
+		`{"email":"new@example.com","password":"password123"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("新邮箱登录状态码 = %d，期望 200，响应体: %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -172,15 +226,15 @@ func TestAdminUserErrors(t *testing.T) {
 			name:       "重复用户名",
 			method:     http.MethodPost,
 			path:       "/admin/users",
-			body:       `{"username":"test-user","password":"password123"}`,
+			body:       `{"email":"test@example.com","password":"password123"}`,
 			wantStatus: http.StatusConflict,
-			wantError:  "username already exists",
+			wantError:  "email already exists",
 		},
 		{
 			name:       "缺少密码",
 			method:     http.MethodPost,
 			path:       "/admin/users",
-			body:       `{"username":"dave"}`,
+			body:       `{"email":"dave@example.com"}`,
 			wantStatus: http.StatusBadRequest,
 			wantError:  "password must be 8-72 bytes",
 		},
@@ -188,15 +242,23 @@ func TestAdminUserErrors(t *testing.T) {
 			name:       "非法角色",
 			method:     http.MethodPost,
 			path:       "/admin/users",
-			body:       `{"username":"dave","password":"password123","role":"root"}`,
+			body:       `{"email":"dave@example.com","password":"password123","role":"root"}`,
 			wantStatus: http.StatusBadRequest,
 			wantError:  `role must be "user" or "admin"`,
+		},
+		{
+			name:       "非法邮箱",
+			method:     http.MethodPost,
+			path:       "/admin/users",
+			body:       `{"email":"not-an-email","password":"password123"}`,
+			wantStatus: http.StatusBadRequest,
+			wantError:  "email must be a valid email address",
 		},
 		{
 			name:       "未知字段",
 			method:     http.MethodPost,
 			path:       "/admin/users",
-			body:       `{"username":"dave","password":"password123","extra":1}`,
+			body:       `{"email":"dave@example.com","password":"password123","extra":1}`,
 			wantStatus: http.StatusBadRequest,
 			wantError:  "invalid JSON body",
 		},

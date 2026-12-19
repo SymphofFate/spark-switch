@@ -27,7 +27,7 @@ func TestRedisSessionStoreSaveAndGet(t *testing.T) {
 
 	user := User{
 		ID:          7,
-		Username:    "alice",
+		Email:       "alice",
 		DisplayName: "Alice",
 		Role:        RoleUser,
 		Enabled:     true,
@@ -52,7 +52,7 @@ func TestRedisSessionStoreSaveAndGet(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
 		t.Fatalf("会话 value 不是用户信息 JSON: %v，原始值: %s", err, raw)
 	}
-	if stored.ID != user.ID || stored.Username != user.Username || stored.DisplayName != user.DisplayName || stored.Role != user.Role {
+	if stored.ID != user.ID || stored.Email != user.Email || stored.DisplayName != user.DisplayName || stored.Role != user.Role {
 		t.Fatalf("会话 value 用户信息不符合预期: %+v", stored)
 	}
 	if got := mr.TTL(tokenKey); got != ttl {
@@ -71,7 +71,7 @@ func TestRedisSessionStoreSaveAndGet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get() 返回错误: %v", err)
 	}
-	if got.ID != user.ID || got.Username != user.Username || got.Role != user.Role {
+	if got.ID != user.ID || got.Email != user.Email || got.Role != user.Role {
 		t.Fatalf("Get() = %+v，期望 %+v", got, user)
 	}
 
@@ -93,7 +93,7 @@ func TestRedisSessionStoreDisabledUserOrCorruptValue(t *testing.T) {
 	store, mr := newTestRedisStore(t)
 	ctx := context.Background()
 
-	disabled := User{ID: 8, Username: "disabled", Role: RoleUser, Enabled: false}
+	disabled := User{ID: 8, Email: "disabled", Role: RoleUser, Enabled: false}
 	if err := store.Save(ctx, "disabled-token", disabled, time.Hour); err != nil {
 		t.Fatalf("Save() 返回错误: %v", err)
 	}
@@ -106,7 +106,7 @@ func TestRedisSessionStoreDisabledUserOrCorruptValue(t *testing.T) {
 		t.Fatalf("损坏 value 错误 = %v，期望 ErrSessionStore", err)
 	}
 
-	mr.Set("spark:auth:token:no-id-token", `{"username":"no-id","enabled":true}`)
+	mr.Set("spark:auth:token:no-id-token", `{"email":"no-id","enabled":true}`)
 	if _, err := store.Get(ctx, "no-id-token"); !errors.Is(err, ErrSessionStore) {
 		t.Fatalf("缺少 id 的 value 错误 = %v，期望 ErrSessionStore", err)
 	}
@@ -115,7 +115,7 @@ func TestRedisSessionStoreDisabledUserOrCorruptValue(t *testing.T) {
 func TestRedisSessionStoreDelete(t *testing.T) {
 	store, mr := newTestRedisStore(t)
 	ctx := context.Background()
-	user := User{ID: 9, Username: "alice", Role: RoleUser, Enabled: true}
+	user := User{ID: 9, Email: "alice", Role: RoleUser, Enabled: true}
 
 	if err := store.Save(ctx, "token-1", user, time.Hour); err != nil {
 		t.Fatalf("Save() 返回错误: %v", err)
@@ -154,8 +154,8 @@ func TestRedisSessionStoreDeleteAll(t *testing.T) {
 	store, mr := newTestRedisStore(t)
 	ctx := context.Background()
 
-	userA := User{ID: 11, Username: "alice", Role: RoleUser, Enabled: true}
-	userB := User{ID: 12, Username: "bob", Role: RoleUser, Enabled: true}
+	userA := User{ID: 11, Email: "alice", Role: RoleUser, Enabled: true}
+	userB := User{ID: 12, Email: "bob", Role: RoleUser, Enabled: true}
 	for _, token := range []string{"a-1", "a-2"} {
 		if err := store.Save(ctx, token, userA, time.Hour); err != nil {
 			t.Fatalf("Save() 返回错误: %v", err)
@@ -192,7 +192,7 @@ func TestRedisSessionStoreUnavailable(t *testing.T) {
 		t.Fatalf("关闭测试客户端失败: %v", err)
 	}
 
-	user := User{ID: 1, Username: "alice", Role: RoleUser, Enabled: true}
+	user := User{ID: 1, Email: "alice", Role: RoleUser, Enabled: true}
 	if err := store.Save(ctx, "token", user, time.Hour); !errors.Is(err, ErrSessionStore) {
 		t.Fatalf("Save() 错误 = %v，期望 ErrSessionStore", err)
 	}
@@ -210,7 +210,7 @@ func TestRedisSessionStoreUnavailable(t *testing.T) {
 func TestRedisSessionStoreValidation(t *testing.T) {
 	store, _ := newTestRedisStore(t)
 	ctx := context.Background()
-	user := User{ID: 1, Username: "alice", Role: RoleUser, Enabled: true}
+	user := User{ID: 1, Email: "alice", Role: RoleUser, Enabled: true}
 
 	if err := store.Save(ctx, "", user, time.Hour); !errors.Is(err, ErrSessionStore) {
 		t.Fatalf("空 Token 保存错误 = %v，期望 ErrSessionStore", err)

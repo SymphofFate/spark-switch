@@ -61,7 +61,7 @@ curl.exe http://localhost:8080/healthz
 # 期望输出：{"status":"ok"}
 
 # 4. 注册并登录（公开接口，不需要 Token）
-$body = '{"username":"alice","password":"password123"}'
+$body = '{"email":"alice@example.com","password":"password123"}'
 $body | curl.exe -sS -X POST http://localhost:8080/v1/auth/register -H "Content-Type: application/json" --data-binary "@-"
 $login = $body | curl.exe -sS -X POST http://localhost:8080/v1/auth/login -H "Content-Type: application/json" --data-binary "@-" | ConvertFrom-Json
 $token = $login.token
@@ -157,7 +157,7 @@ SPARK_LOG_FILE=logs/spark-switch.log
 
 - 生成 32 位十六进制随机 `request_id`（16 字节 `crypto/rand`），并在响应头 `X-Request-ID` 中返回；客户端报障时可以用它定位日志；
 - 为请求创建带 `request_id` 的子 logger，handler 的错误日志和最终访问日志都会带上这个字段；
-- 请求完成后输出一条结构化“请求完成”日志，包含 `method`、`path`、`status`、`duration_ms`、`remote_addr`；鉴权通过的请求还会带上 `user_id`（只记录用户主键，不记录 Token、用户名或密码）；
+- 请求完成后输出一条结构化“请求完成”日志，包含 `method`、`path`、`status`、`duration_ms`、`remote_addr`；鉴权通过的请求还会带上 `user_id`（只记录用户主键，不记录 Token、邮箱或密码）；
 - 对聊天请求额外记录 `model_code`、`usage_found`；上游返回 usage 时再记录 `prompt_tokens`、`completion_tokens`、`total_tokens`、`cached_tokens`、`reasoning_tokens`。
 
 示例（单行结构日志，字段顺序可能略有不同）：
@@ -202,7 +202,7 @@ SPARK_MYSQL_DSN=user:password@tcp(127.0.0.1:3306)/switch?charset=utf8mb4&parseTi
 
 - `upstreams`：上游 AI 服务，包含 `id`、`name`（唯一）、`protocol`、`base_url`、`api_key`、`enabled`、`created_at`、`updated_at`；
 - `ai_models`：模型路由，包含 `id`、`model_code`（唯一，客户端展示/请求模型代号）、`upstream_model`（实际发给上游的模型名）、`upstream_id`（外键到 `upstreams.id`）、`enabled`、`created_at`、`updated_at`；
-- `users`：用户账号，包含 `id`、`username`（唯一，规范化为小写）、`password_hash`（bcrypt，不保存明文）、`display_name`、`role`（`user` / `admin`）、`enabled`、`created_at`、`updated_at`；
+- `users`：用户账号，包含 `id`、`email`（唯一，主账号登录标识，保存前转成小写）、`password_hash`（bcrypt，不保存明文）、`display_name`、`role`（`user` / `admin`）、`enabled`、`created_at`、`updated_at`；
 - `request_logs`：请求日志与 token 用量，包含 `id`、`user_id`（当前登录用户，外键到 `users.id`；删除用户时置为 NULL 保留历史日志）、`request_id`（唯一）、`model_code`、`status_code`、`duration_ms`、`usage_found`、`prompt_tokens`、`completion_tokens`、`total_tokens`、`cached_tokens`、`reasoning_tokens`、`created_at`。
 
 ### 配置上游和模型
@@ -255,7 +255,7 @@ LIMIT 20;
 实现说明：
 
 - 当前使用 `database/sql` + `github.com/go-sql-driver/mysql`，没有引入 ORM；
-- 迁移文件位于 `internal/store/migrations/`（`0001_create_request_logs.sql`、`0002_create_upstreams.sql`、`0003_create_ai_models.sql`、`0004_alter_request_logs_user_and_model_code.sql`、`0005_add_ai_models_upstream_model.sql`、`0006_backfill_ai_models_upstream_model.sql`、`0007_create_users.sql`、`0008_add_request_logs_user_fk.sql`）；
+- 迁移文件位于 `internal/store/migrations/`（`0001_create_request_logs.sql`、`0002_create_upstreams.sql`、`0003_create_ai_models.sql`、`0004_alter_request_logs_user_and_model_code.sql`、`0005_add_ai_models_upstream_model.sql`、`0006_backfill_ai_models_upstream_model.sql`、`0007_create_users.sql`、`0008_add_request_logs_user_fk.sql`、`0009_use_email_for_users.sql`）；
 - 本地开发使用 root 账号只是为了方便，生产环境应使用最小权限的专用账号，并把 DSN 放进 Secret 管理。
 
 
@@ -406,7 +406,7 @@ curl.exe -sS -X DELETE http://localhost:8080/admin/upstreams/1 -H "Authorization
 
 ```powershell
 # 创建一个管理员用户（role 省略时默认 user，enabled 省略时默认 true）
-$body = '{"username":"admin","password":"admin-password-123","display_name":"Administrator","role":"admin"}'
+$body = '{"email":"admin@example.com","password":"admin-password-123","display_name":"Administrator","role":"admin"}'
 $body | curl.exe -sS -X POST http://localhost:8080/admin/users `
   -H "Authorization: Bearer $adminKey" `
   -H "Content-Type: application/json" `
@@ -423,22 +423,26 @@ $body | curl.exe -sS -X PATCH http://localhost:8080/admin/users/2 -H "Authorizat
 $body = '{"password":"new-password-456"}'
 $body | curl.exe -sS -X PATCH http://localhost:8080/admin/users/2 -H "Authorization: Bearer $adminKey" -H "Content-Type: application/json" --data-binary "@-"
 
+# 修改登录邮箱：同样会立即吊销该用户的所有登录 Token
+$body = '{"email":"new-email@example.com"}'
+$body | curl.exe -sS -X PATCH http://localhost:8080/admin/users/2 -H "Authorization: Bearer $adminKey" -H "Content-Type: application/json" --data-binary "@-"
+
 # 删除用户：先吊销全部会话，再删除记录；历史 request_logs 的 user_id 置为 NULL
 curl.exe -sS -X DELETE http://localhost:8080/admin/users/2 -H "Authorization: Bearer $adminKey"
 ```
 
-- 用户名不可修改；用户名重复返回 409 `username already exists`；用户不存在返回 404 `record not found`；
-- `PATCH` 至少传一个字段，否则返回 400 `no fields to update`；
-- 禁用账号、修改密码、变更角色、删除用户时，服务先在 Redis 中吊销该用户的全部 Token，再写库；如果 Redis 不可用会返回 503，且不会先把用户改成禁用状态，避免旧 Token 继续有效；
+- 邮箱是唯一登录标识，大小写不敏感（保存前转成小写）；邮箱重复返回 409 `email already exists`；用户不存在返回 404 `record not found`；
+- `PATCH` 至少传一个字段，否则返回 400 `no fields to update`；邮箱可以通过 `PATCH` 修改；
+- 修改邮箱、禁用账号、修改密码、变更角色、删除用户时，服务先在 Redis 中吊销该用户的全部 Token，再写库；如果 Redis 不可用会返回 503，且不会先把用户改成禁用状态，避免旧 Token 继续有效；
 - 修改展示名不会吊销会话；Redis 中保存的是登录时的用户信息快照，展示名在用户下次登录后更新；
 - 管理员创建用户时可以直接指定 `role=admin`；普通用户登录后的 Token 不能访问管理接口；
-- 直接修改 MySQL 的 `users` 表不会自动吊销 Redis 中的会话，也不会更新 Redis 中的用户信息快照；禁用、改密、改角色等操作请通过管理接口完成。
+- 直接修改 MySQL 的 `users` 表不会自动吊销 Redis 中的会话，也不会更新 Redis 中的用户信息快照；禁用、改密、改角色、修改邮箱等操作请通过管理接口完成。
 
 > 管理 Key 是本地开发/自用的管理凭证，不要提交到 Git；管理员用户 Token 同样属于敏感凭证。管理接口不会把请求体（其中可能含 `api_key` 或密码）写入日志。后续可以继续增加审计日志与更细粒度权限。
 
 ## 用户与 API 鉴权
 
-当前使用 MySQL 用户表 + Redis 会话 Token，不再使用固定的客户端 API Key，也不使用 JWT。
+当前使用 MySQL 用户表 + Redis 会话 Token，不再使用固定的客户端 API Key，也不使用 JWT。主账号的登录标识是**邮箱**：`email` 唯一、不区分大小写，密码使用 bcrypt 哈希保存；当前只支持邮箱 + 密码登录，不发送邮箱验证码，也暂不支持邮箱找回密码。
 
 ### Token 与会话模型
 
@@ -463,7 +467,7 @@ spark:auth:user:tokens:<uid>  -> set，记录该用户当前所有 Token，用�
 | 方法 | 路径 | 鉴权 | 说明 |
 | --- | --- | --- | --- |
 | `POST` | `/v1/auth/register` | 无 | 公开注册普通用户；受 `SPARK_AUTH_ALLOW_REGISTER` 控制 |
-| `POST` | `/v1/auth/login` | 无 | 用户名密码登录，返回 Token |
+| `POST` | `/v1/auth/login` | 无 | 邮箱密码登录，返回 Token |
 | `POST` | `/v1/auth/logout` | Bearer Token | 删除当前 Token，返回 204 |
 | `GET` | `/v1/auth/me` | Bearer Token | 返回当前 Token 对应的用户信息 |
 
@@ -472,8 +476,8 @@ spark:auth:user:tokens:<uid>  -> set，记录该用户当前所有 Token，用�
 注册/登录示例：
 
 ```powershell
-# 注册（用户名会被规范化为小写；密码 8-72 字节）
-$body = '{"username":"alice","password":"password123","display_name":"Alice"}'
+# 注册（邮箱是登录账号，会转成小写；密码 8-72 字节）
+$body = '{"email":"alice@example.com","password":"password123","display_name":"Alice"}'
 $body | curl.exe -sS -X POST http://localhost:8080/v1/auth/register `
   -H "Content-Type: application/json" --data-binary "@-"
 
@@ -499,7 +503,7 @@ curl.exe -X POST -H "Authorization: Bearer $token" http://localhost:8080/v1/auth
   "expires_at": "2026-12-26T09:00:00Z",
   "user": {
     "id": 1,
-    "username": "alice",
+    "email": "alice@example.com",
     "display_name": "Alice",
     "role": "user",
     "enabled": true,
@@ -512,12 +516,12 @@ curl.exe -X POST -H "Authorization: Bearer $token" http://localhost:8080/v1/auth
 
 | 状态码 | 示例 `error` | 触发条件 |
 | --- | --- | --- |
-| `400` | `invalid JSON body` / `username must be ...` | 请求体非法、字段未知或校验失败 |
+| `400` | `invalid JSON body` / `email must be a valid email address` | 请求体非法、字段未知或校验失败 |
 | `401` | `invalid or missing token` | 未携带 Token、格式错误、Token 不存在或已过期 |
-| `401` | `invalid username or password` | 登录用户名或密码错误 |
+| `401` | `invalid email or password` | 登录邮箱或密码错误 |
 | `403` | `account is disabled` | 账号被禁用 |
 | `403` | `registration is disabled` | 服务关闭了公开注册 |
-| `409` | `username already exists` | 注册用户名重复 |
+| `409` | `email already exists` | 注册邮箱重复 |
 | `503` | `authentication service unavailable` | Redis 不可用等鉴权存储故障 |
 
 401 响应示例：

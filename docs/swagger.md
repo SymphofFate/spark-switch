@@ -48,7 +48,7 @@
 | --- | --- | --- | --- | --- | --- |
 | `GET` | `/healthz` | Health | `healthz` | 无 | 存活检查 |
 | `POST` | `/v1/auth/register` | Auth API | `register` | 无 | 公开注册普通用户（受 `SPARK_AUTH_ALLOW_REGISTER` 控制） |
-| `POST` | `/v1/auth/login` | Auth API | `login` | 无 | 用户名密码登录，返回登录 Token |
+| `POST` | `/v1/auth/login` | Auth API | `login` | 无 | 邮箱密码登录，返回登录 Token |
 | `POST` | `/v1/auth/logout` | Auth API | `logout` | UserToken | 删除当前 Token |
 | `GET` | `/v1/auth/me` | Auth API | `me` | UserToken | 当前登录用户信息 |
 | `GET` | `/v1/ping` | Client API | `ping` | UserToken | 鉴权调试 |
@@ -114,7 +114,7 @@ X-Request-ID: 6f1f0f1a8e874f03bfef0f8b1f0f1a8e
 }
 ```
 
-管理接口凭证无效时 `error` 为 `invalid or missing credentials`；登录接口密码错误时 `error` 为 `invalid username or password`，响应格式相同。鉴权存储（Redis）故障时返回 `503`，`error` 为 `authentication service unavailable`。
+管理接口凭证无效时 `error` 为 `invalid or missing credentials`；登录接口密码错误时 `error` 为 `invalid email or password`，响应格式相同。鉴权存储（Redis）故障时返回 `503`，`error` 为 `authentication service unavailable`。
 
 ---
 
@@ -164,7 +164,7 @@ X-Request-ID: 6f1f0f1a8e874f03bfef0f8b1f0f1a8e
 | `403` | 无权限 | 普通用户 Token 访问管理接口、账号被禁用、公开注册已关闭 |
 | `404` | 资源不存在 | 管理接口按 id 更新/删除时未找到记录 |
 | `405` | 方法不支持 | 路径存在但方法不匹配 |
-| `409` | 冲突 | 用户名、上游名称或模型代号重复、上游仍被引用/仍有启用模型 |
+| `409` | 冲突 | 邮箱、上游名称或模型代号重复、上游仍被引用/仍有启用模型 |
 | `413` | 请求体过大 | 聊天请求超过 10 MiB，管理/认证请求超过各自上限 |
 | `500` | 服务错误 | 数据库操作失败、管理配置写库后热加载失败等 |
 | `502` | 上游错误 | 网络错误、上游鉴权失败、读取上游响应失败 |
@@ -458,7 +458,7 @@ data: [DONE]
 
 ### 5.4 认证接口
 
-认证接口用于注册用户、登录获取 Token、退出登录和查询当前用户。注册/登录公开，不需要 Token；退出登录和 `me` 需要 `Authorization: Bearer <登录 Token>`。
+认证接口用于注册用户、登录获取 Token、退出登录和查询当前用户。主账号使用**邮箱 + 密码**登录：`email` 唯一、不区分大小写，密码使用 bcrypt 哈希保存；当前不发送邮箱验证码，暂不支持邮箱找回密码。注册/登录公开，不需要 Token；退出登录和 `me` 需要 `Authorization: Bearer <登录 Token>`。
 
 #### POST /v1/auth/register
 
@@ -470,12 +470,12 @@ data: [DONE]
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `username` | string | 是 | 3-32 位字母、数字或 `. _ -`，首字符必须为字母或数字；会去除首尾空白并转成小写 |
+| `email` | string | 是 | 合法邮箱地址（最长 254 字节）；会去除首尾空白并转成小写 |
 | `password` | string | 是 | 8-72 字节；服务端只保存 bcrypt 哈希 |
-| `display_name` | string | 否 | 最长 64 个字符；为空或缺省时回退为用户名 |
+| `display_name` | string | 否 | 最长 64 个字符；为空或缺省时回退为邮箱 @ 前面的部分 |
 
 ```powershell
-$body = '{"username":"alice","password":"password123","display_name":"Alice"}'
+$body = '{"email":"alice@example.com","password":"password123","display_name":"Alice"}'
 $body | curl.exe -sS -X POST http://localhost:8080/v1/auth/register `
   -H "Content-Type: application/json" --data-binary "@-"
 ```
@@ -487,7 +487,7 @@ $body | curl.exe -sS -X POST http://localhost:8080/v1/auth/register `
 | `201` | [RegisterResponse](#registerresponse) | 注册成功 |
 | `400` | [ErrorResponse](#errorresponse) | JSON 非法、未知字段或字段校验失败 |
 | `403` | [ErrorResponse](#errorresponse) | 公开注册已关闭 |
-| `409` | [ErrorResponse](#errorresponse) | 用户名已存在（`username already exists`） |
+| `409` | [ErrorResponse](#errorresponse) | 邮箱已存在（`email already exists`） |
 | `413` | [ErrorResponse](#errorresponse) | 请求体超过 64 KiB |
 | `500` | [ErrorResponse](#errorresponse) | 写库失败 |
 
@@ -495,7 +495,7 @@ $body | curl.exe -sS -X POST http://localhost:8080/v1/auth/register `
 {
   "user": {
     "id": 1,
-    "username": "alice",
+    "email": "alice@example.com",
     "display_name": "Alice",
     "role": "user",
     "enabled": true,
@@ -510,17 +510,17 @@ $body | curl.exe -sS -X POST http://localhost:8080/v1/auth/register `
 
 **Tag**: Auth API · **操作 ID**: `login` · **鉴权**: 无
 
-校验用户名密码，成功后签发随机登录 Token。Token 是 32 字节随机数的 base64url 编码（43 个字符），不是 JWT；Redis 中 `spark:auth:token:<token>` 的 value 是用户信息 JSON，并带 `SPARK_AUTH_TOKEN_TTL`（默认 168h）的过期时间。
+校验邮箱密码，成功后签发随机登录 Token。Token 是 32 字节随机数的 base64url 编码（43 个字符），不是 JWT；Redis 中 `spark:auth:token:<token>` 的 value 是用户信息 JSON，并带 `SPARK_AUTH_TOKEN_TTL`（默认 168h）的过期时间。
 
 **请求体：LoginRequest**
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `username` | string | 是 | 用户名，大小写不敏感 |
+| `email` | string | 是 | 邮箱，大小写不敏感 |
 | `password` | string | 是 | 明文密码 |
 
 ```powershell
-$body = '{"username":"alice","password":"password123"}'
+$body = '{"email":"alice@example.com","password":"password123"}'
 $login = $body | curl.exe -sS -X POST http://localhost:8080/v1/auth/login `
   -H "Content-Type: application/json" --data-binary "@-" | ConvertFrom-Json
 $token = $login.token
@@ -532,7 +532,7 @@ $token = $login.token
 | --- | --- | --- |
 | `200` | [LoginResponse](#loginresponse) | 登录成功 |
 | `400` | [ErrorResponse](#errorresponse) | JSON 非法、未知字段 |
-| `401` | [ErrorResponse](#errorresponse) | 用户名或密码错误（`invalid username or password`） |
+| `401` | [ErrorResponse](#errorresponse) | 邮箱或密码错误（`invalid email or password`） |
 | `403` | [ErrorResponse](#errorresponse) | 账号被禁用（`account is disabled`） |
 | `413` | [ErrorResponse](#errorresponse) | 请求体超过 64 KiB |
 | `503` | [ErrorResponse](#errorresponse) | Redis 不可用（`authentication service unavailable`） |
@@ -544,7 +544,7 @@ $token = $login.token
   "expires_at": "2026-12-26T09:00:00Z",
   "user": {
     "id": 1,
-    "username": "alice",
+    "email": "alice@example.com",
     "display_name": "Alice",
     "role": "user",
     "enabled": true,
@@ -604,7 +604,7 @@ curl.exe -H "Authorization: Bearer $token" http://localhost:8080/v1/auth/me
 {
   "user": {
     "id": 1,
-    "username": "alice",
+    "email": "alice@example.com",
     "display_name": "Alice",
     "role": "user",
     "enabled": true,
@@ -626,8 +626,8 @@ curl.exe -H "Authorization: Bearer $token" http://localhost:8080/v1/auth/me
 | 列表范围 | `GET` 返回所有上游/模型/用户，包括 `enabled=false` 的记录 |
 | 排序 | 按 `id` 升序 |
 | 分页 | 当前没有分页，一次返回全部记录 |
-| 创建默认值 | `enabled` 默认 `true`；上游 `protocol` 默认 `openai`；模型 `upstream_model` 缺省等于 `model_code`；用户 `role` 默认 `user`、`display_name` 缺省回退为用户名 |
-| 用户会话 | 用户响应不返回密码哈希；禁用用户、修改密码、变更角色、删除用户会先吊销该用户的全部 Redis 会话再写库；修改展示名不吊销会话；修改展示名不会立即刷新 Redis 中的用户信息快照 |
+| 创建默认值 | `enabled` 默认 `true`；上游 `protocol` 默认 `openai`；模型 `upstream_model` 缺省等于 `model_code`；用户 `role` 默认 `user`、`display_name` 缺省回退为邮箱 @ 前面的部分 |
+| 用户会话 | 用户响应不返回密码哈希；修改邮箱、禁用用户、修改密码、变更角色、删除用户会先吊销该用户的全部 Redis 会话再写库；修改展示名不吊销会话；修改展示名不会立即刷新 Redis 中的用户信息快照 |
 | 模型映射 | `model_code` 是客户端展示/请求模型代号；`upstream_model` 是实际发给上游的模型名；多个 `model_code` 可以映射到同一个 `upstream_model`；数据库中历史空值在读取时按 `model_code` 回退 |
 | 模型状态 | 模型响应中的 `enabled` 可写，`status` 是派生只读字段（`enabled` / `disabled`）；用 `PATCH /admin/models/{id}` 传 `{"enabled":false}` 禁用、`{"enabled":true}` 启用；`DELETE /admin/models/{id}` 删除模型 |
 | 部分更新 | `PATCH` 只更新请求中出现的字段，至少要传一个字段，否则返回 `400 no fields to update` |
@@ -636,7 +636,7 @@ curl.exe -H "Authorization: Bearer $token" http://localhost:8080/v1/auth/me
 | 热加载失败 | 接口返回 `500`，格式为 `configuration saved but reload failed: ...`；数据库修改已经写入，旧路由仍然有效。此时应先修正配置，再刷新界面 |
 | 直接改库 | 直接修改 MySQL 不会自动触发重载，需要重启服务 |
 | 未知字段 | 请求体中出现未知字段时返回 `400 invalid JSON body` |
-| 长度限制 | 受数据库字段长度限制：上游 `name` 64、`protocol` 32、`base_url` 255、`api_key` 512；模型 `model_code` 64、`upstream_model` 128；用户 `username` 64（实际规范为 3-32 位）、`display_name` 64、`password` 8-72 字节 |
+| 长度限制 | 受数据库字段长度限制：上游 `name` 64、`protocol` 32、`base_url` 255、`api_key` 512；模型 `model_code` 64、`upstream_model` 128；用户 `email` 254、`display_name` 64、`password` 8-72 字节 |
 
 ### 6.2 上游接口
 
@@ -1127,7 +1127,7 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
   "users": [
     {
       "id": 1,
-      "username": "admin",
+      "email": "admin@example.com",
       "display_name": "Administrator",
       "role": "admin",
       "enabled": true,
@@ -1141,21 +1141,21 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
 
 #### POST /admin/users
 
-创建用户。用户名会规范化为小写；用户名不可重复。
+创建用户。邮箱会规范化为小写；邮箱不可重复。
 
 **请求体：UserCreateRequest**
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `username` | string | 是 | 3-32 位字母、数字或 `. _ -`，首字符必须为字母或数字 |
+| `email` | string | 是 | 合法邮箱地址（最长 254 字节）；保存前转成小写 |
 | `password` | string | 是 | 8-72 字节，只保存 bcrypt 哈希 |
-| `display_name` | string | 否 | 最长 64 个字符；为空或省略时回退为用户名 |
+| `display_name` | string | 否 | 最长 64 个字符；为空或省略时回退为邮箱 @ 前面的部分 |
 | `role` | string | 否 | `user`（默认）或 `admin` |
 | `enabled` | boolean | 否 | 默认 `true` |
 
 ```powershell
 $adminKey = '<SPARK_ADMIN_API_KEY>'
-$body = '{"username":"admin","password":"admin-password-123","display_name":"Administrator","role":"admin"}'
+$body = '{"email":"admin@example.com","password":"admin-password-123","display_name":"Administrator","role":"admin"}'
 $body | curl.exe -sS -X POST http://localhost:8080/admin/users `
   -H "Authorization: Bearer $adminKey" `
   -H "Content-Type: application/json" --data-binary "@-"
@@ -1166,10 +1166,10 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/users `
 | 状态码 | 响应模型 | 说明 |
 | --- | --- | --- |
 | `201` | [User](#user) | 创建成功 |
-| `400` | [ErrorResponse](#errorresponse) | JSON 非法、未知字段、用户名/密码/角色校验失败 |
+| `400` | [ErrorResponse](#errorresponse) | JSON 非法、未知字段、邮箱/密码/角色校验失败 |
 | `401` | [ErrorResponse](#errorresponse) | 管理凭证缺失或无效 |
 | `403` | [ErrorResponse](#errorresponse) | 使用普通用户 Token 访问管理接口 |
-| `409` | [ErrorResponse](#errorresponse) | 用户名已存在（`username already exists`） |
+| `409` | [ErrorResponse](#errorresponse) | 邮箱已存在（`email already exists`） |
 | `413` | [ErrorResponse](#errorresponse) | 请求体超过 1 MiB |
 | `500` | [ErrorResponse](#errorresponse) | 写库失败 |
 
@@ -1177,7 +1177,7 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/users `
 
 #### PATCH /admin/users/{id}
 
-部分更新用户。至少传一个字段。**用户名不可修改**；需要改用户名时请删除后重建。
+部分更新用户。至少传一个字段。邮箱可以通过 `email` 字段修改；修改邮箱会吊销该用户的全部会话。
 
 **路径参数**
 
@@ -1189,7 +1189,8 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/users `
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `display_name` | string | 否 | 最长 64 个字符；空字符串会回退为用户名 |
+| `email` | string | 否 | 新登录邮箱，合法邮箱地址（最长 254 字节）；会转成小写，修改后吊销全部会话 |
+| `display_name` | string | 否 | 最长 64 个字符；空字符串会回退为邮箱 @ 前面的部分 |
 | `password` | string | 否 | 新密码，8-72 字节 |
 | `role` | string | 否 | `user` 或 `admin` |
 | `enabled` | boolean | 否 | `false` 禁用 / `true` 启用 |
@@ -1217,16 +1218,18 @@ $body | curl.exe -sS -X PATCH http://localhost:8080/admin/users/2 `
 | `401` | [ErrorResponse](#errorresponse) | 管理凭证缺失或无效 |
 | `403` | [ErrorResponse](#errorresponse) | 使用普通用户 Token 访问管理接口 |
 | `404` | [ErrorResponse](#errorresponse) | 用户不存在（`record not found`） |
+| `409` | [ErrorResponse](#errorresponse) | 新邮箱已被其他用户使用（`email already exists`） |
 | `413` | [ErrorResponse](#errorresponse) | 请求体超过 1 MiB |
 | `500` | [ErrorResponse](#errorresponse) | 写库失败 |
 | `503` | [ErrorResponse](#errorresponse) | 需要吊销会话但 Redis 不可用（`authentication service unavailable`）；此时数据库不会先被修改 |
 
 说明：
 
-- 禁用账号（`enabled` 由 true 变 false）、修改密码、变更角色会先吊销该用户的全部 Token，再写库；
+- 修改邮箱、禁用账号（`enabled` 由 true 变 false）、修改密码、变更角色会先吊销该用户的全部 Token，再写库；
+- 修改邮箱后旧邮箱不能再登录，新邮箱成为登录标识；
 - 修改展示名不会吊销会话；Redis 中保存的是登录时的用户信息快照，展示名在用户下次登录后更新；
 - 更新密码后，旧密码立即失效，旧 Token 立即失效，用户需要用新密码重新登录；
-- 直接修改 MySQL 的 `users` 表不会自动吊销 Redis 会话，也不会更新会话中的用户信息快照；请通过管理接口完成禁用、改密、改角色等操作。
+- 直接修改 MySQL 的 `users` 表不会自动吊销 Redis 会话，也不会更新会话中的用户信息快照；请通过管理接口完成禁用、改密、改角色、修改邮箱等操作。
 
 ---
 
@@ -1270,7 +1273,7 @@ $body | curl.exe -sS -X PATCH http://localhost:8080/admin/users/2 `
 | `404` | `upstream not found` | 模型测试接口的 upstream_id 不存在 |
 | `400` | `cannot enable a model for a disabled upstream` | 模型启用但关联上游已禁用 |
 | `400` | `no fields to update` | PATCH 请求体为空对象（模型或用户） |
-| `400` | `username must be 3-32 characters and contain only lowercase letters, digits, '.', '_' or '-'` | 用户名格式不合法 |
+| `400` | `email must be a valid email address` | 邮箱格式不合法 |
 | `400` | `password must be 8-72 bytes` | 用户密码长度不合法 |
 | `400` | `display_name must be at most 64 characters` | 展示名过长 |
 | `400` | `role must be "user" or "admin"` | 用户角色不合法 |
@@ -1279,7 +1282,7 @@ $body | curl.exe -sS -X PATCH http://localhost:8080/admin/users/2 `
 | `403` | `admin privileges required` | 使用普通用户 Token 访问管理接口 |
 | `404` | `record not found` | 上游/模型/用户 id 不存在 |
 | `409` | `record already exists` | 上游名称或模型代号重复 |
-| `409` | `username already exists` | 用户名重复 |
+| `409` | `email already exists` | 邮箱重复 |
 | `409` | `upstream still has enabled models` | 禁用仍有启用模型的上游 |
 | `409` | `upstream is still referenced by models` | 删除仍被模型引用的上游 |
 | `413` | `request body too large` | 管理请求体超过 1 MiB |
@@ -1312,8 +1315,8 @@ $body | curl.exe -sS -X PATCH http://localhost:8080/admin/users/2 `
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `id` | integer (uint64) | 是 | 用户主键 |
-| `username` | string | 是 | 用户名，唯一，已规范化为小写 |
-| `display_name` | string | 是 | 展示名称；创建时为空会回退为用户名 |
+| `email` | string | 是 | 登录邮箱，唯一，保存前转成小写 |
+| `display_name` | string | 是 | 展示名称；创建时为空会回退为邮箱 @ 前面的部分 |
 | `role` | string | 是 | `user` 或 `admin` |
 | `enabled` | boolean | 是 | 是否启用 |
 | `created_at` | string (date-time) | 是 | 创建时间（RFC3339） |
@@ -1322,9 +1325,9 @@ $body | curl.exe -sS -X PATCH http://localhost:8080/admin/users/2 `
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `username` | string | 是 | 3-32 位字母、数字或 `. _ -`；会转成小写 |
+| `email` | string | 是 | 合法邮箱地址（最长 254 字节）；保存前转成小写 |
 | `password` | string | 是 | 8-72 字节 |
-| `display_name` | string | 否 | ≤64 个字符；为空时回退为用户名 |
+| `display_name` | string | 否 | ≤64 个字符；为空时回退为邮箱 @ 前面的部分 |
 
 ### RegisterResponse
 
@@ -1336,7 +1339,7 @@ $body | curl.exe -sS -X PATCH http://localhost:8080/admin/users/2 `
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `username` | string | 是 | 用户名，大小写不敏感 |
+| `email` | string | 是 | 邮箱，大小写不敏感 |
 | `password` | string | 是 | 明文密码 |
 
 ### LoginResponse
@@ -1358,9 +1361,9 @@ $body | curl.exe -sS -X PATCH http://localhost:8080/admin/users/2 `
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `username` | string | 是 | 3-32 位字母、数字或 `. _ -` |
+| `email` | string | 是 | 合法邮箱地址（最长 254 字节） |
 | `password` | string | 是 | 8-72 字节；只保存 bcrypt 哈希 |
-| `display_name` | string | 否 | ≤64 个字符；为空或省略时回退为用户名 |
+| `display_name` | string | 否 | ≤64 个字符；为空或省略时回退为邮箱 @ 前面的部分 |
 | `role` | string | 否 | `user`（默认）或 `admin` |
 | `enabled` | boolean | 否 | 默认 `true` |
 
@@ -1370,7 +1373,8 @@ $body | curl.exe -sS -X PATCH http://localhost:8080/admin/users/2 `
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `display_name` | string | 否 | ≤64 个字符；空字符串回退为用户名 |
+| `email` | string | 否 | 新登录邮箱；修改后旧 Token 全部失效 |
+| `display_name` | string | 否 | ≤64 个字符；空字符串回退为邮箱 @ 前面的部分 |
 | `password` | string | 否 | 新密码，8-72 字节；修改后旧 Token 全部失效 |
 | `role` | string | 否 | `user` 或 `admin`；变更后旧 Token 全部失效 |
 | `enabled` | boolean | 否 | `false` 禁用；禁用后旧 Token 全部失效 |

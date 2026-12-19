@@ -3,7 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
-	"regexp"
+	"net/mail"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -19,19 +19,19 @@ const (
 
 // 用户相关错误。HTTP 层用 errors.Is 判断后映射成合适的状态码。
 var (
-	// ErrUserNotFound 表示按用户名或用户 ID 查不到用户。
+	// ErrUserNotFound 表示按邮箱或用户 ID 查不到用户。
 	ErrUserNotFound = errors.New("user not found")
-	// ErrUsernameTaken 表示用户名已存在。
-	ErrUsernameTaken = errors.New("username already exists")
-	// ErrInvalidCredentials 表示用户名或密码不正确。
-	ErrInvalidCredentials = errors.New("invalid username or password")
+	// ErrEmailTaken 表示邮箱已存在。
+	ErrEmailTaken = errors.New("email already exists")
+	// ErrInvalidCredentials 表示邮箱或密码不正确。
+	ErrInvalidCredentials = errors.New("invalid email or password")
 	// ErrUserDisabled 表示账号已被管理员禁用。
 	ErrUserDisabled = errors.New("account is disabled")
 	// ErrRegistrationDisabled 表示当前配置不允许公开注册。
 	ErrRegistrationDisabled = errors.New("registration is disabled")
 )
 
-// ValidationError 表示请求参数不合法（例如用户名格式、密码长度）。
+// ValidationError 表示请求参数不合法（例如邮箱格式、密码长度）。
 // HTTP 层可以把它映射为 400，并把 Message 直接返回给调用方。
 type ValidationError struct {
 	Message string
@@ -43,11 +43,12 @@ func (e *ValidationError) Error() string {
 
 // User 是可公开的用户信息，也是写入 Redis 会话值时使用的结构。
 //
+// 主账号使用邮箱登录；email 是唯一的登录标识，保存前会去除首尾空白并转成小写。
 // 注意：这里不包含密码哈希。密码哈希只存在于 MySQL 的 users 表和 UserRecord 中，
 // 不会进入 Redis，也不会出现在任何 API 响应里。
 type User struct {
 	ID          uint64    `json:"id"`
-	Username    string    `json:"username"`
+	Email       string    `json:"email"`
 	DisplayName string    `json:"display_name"`
 	Role        string    `json:"role"`
 	Enabled     bool      `json:"enabled"`
@@ -65,32 +66,42 @@ type UserRecord struct {
 // 生产实现是 *store.MySQLStore，测试中使用内存实现。
 type UserStore interface {
 	CreateUser(ctx context.Context, record UserRecord) (uint64, error)
-	GetUserByUsername(ctx context.Context, username string) (UserRecord, error)
+	GetUserByEmail(ctx context.Context, email string) (UserRecord, error)
 	GetUserByID(ctx context.Context, id uint64) (UserRecord, error)
 	ListUsers(ctx context.Context) ([]UserRecord, error)
 	UpdateUser(ctx context.Context, record UserRecord) error
 	DeleteUser(ctx context.Context, id uint64) error
 }
 
-// 用户名统一转成小写，限制为 3-32 位的字母、数字和 . _ -，
-// 避免出现 Alice 和 alice 两个看起来一样的账号。
-var usernamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{2,31}$`)
+const (
+	maxEmailBytes       = 254
+	maxDisplayNameChars = 64
+)
 
-const maxDisplayNameChars = 64
-
-// normalizeUsername 去除首尾空白并转成小写后校验用户名格式。
-func normalizeUsername(raw string) (string, error) {
-	username := strings.ToLower(strings.TrimSpace(raw))
-	if !usernamePattern.MatchString(username) {
-		return "", &ValidationError{
-			Message: "username must be 3-32 characters and contain only lowercase letters, digits, '.', '_' or '-'",
-		}
+// normalizeEmail 去除首尾空白、转成小写并校验邮箱格式。
+// 邮箱作为登录账号保存，因此统一使用小写，避免 Alice@Example.com 和 alice@example.com 变成两个账号。
+func normalizeEmail(raw string) (string, error) {
+	email := strings.ToLower(strings.TrimSpace(raw))
+	if email == "" || len(email) > maxEmailBytes || strings.ContainsAny(email, " \t\r\n") {
+		return "", &ValidationError{Message: "email must be a valid email address"}
 	}
-	return username, nil
+	addr, err := mail.ParseAddress(email)
+	if err != nil || addr.Name != "" || addr.Address != email {
+		return "", &ValidationError{Message: "email must be a valid email address"}
+	}
+	return email, nil
+}
+
+// emailLocalPart 返回邮箱 @ 前面的部分，用作 display_name 的默认值。
+func emailLocalPart(email string) string {
+	if at := strings.IndexByte(email, '@'); at > 0 {
+		return email[:at]
+	}
+	return email
 }
 
 // normalizeDisplayName 去除首尾空白并限制长度。
-// 创建用户时若为空则回退为用户名，保证展示名称始终可用。
+// 为空时回退到 fallback（创建用户时使用邮箱 @ 前面的部分，保证展示名称始终可用）。
 func normalizeDisplayName(raw, fallback string) (string, error) {
 	displayName := strings.TrimSpace(raw)
 	if displayName == "" {

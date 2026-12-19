@@ -18,7 +18,7 @@ const maxAuthRequestBodyBytes = 64 << 10
 // userResponse 是所有接口返回的用户信息（不包含密码哈希）。
 type userResponse struct {
 	ID          uint64    `json:"id"`
-	Username    string    `json:"username"`
+	Email       string    `json:"email"`
 	DisplayName string    `json:"display_name"`
 	Role        string    `json:"role"`
 	Enabled     bool      `json:"enabled"`
@@ -28,7 +28,7 @@ type userResponse struct {
 func toUserResponse(user auth.User) userResponse {
 	return userResponse{
 		ID:          user.ID,
-		Username:    user.Username,
+		Email:       user.Email,
 		DisplayName: user.DisplayName,
 		Role:        user.Role,
 		Enabled:     user.Enabled,
@@ -81,10 +81,10 @@ func (h *authHandler) writeAuthError(w http.ResponseWriter, r *http.Request, act
 		writeJSONError(w, http.StatusBadRequest, validation.Message)
 	case errors.Is(err, auth.ErrRegistrationDisabled):
 		writeJSONError(w, http.StatusForbidden, "registration is disabled")
-	case errors.Is(err, auth.ErrUsernameTaken):
-		writeJSONError(w, http.StatusConflict, "username already exists")
+	case errors.Is(err, auth.ErrEmailTaken):
+		writeJSONError(w, http.StatusConflict, "email already exists")
 	case errors.Is(err, auth.ErrInvalidCredentials):
-		writeUnauthorizedMessage(w, "invalid username or password")
+		writeUnauthorizedMessage(w, "invalid email or password")
 	case errors.Is(err, auth.ErrUserDisabled):
 		writeJSONError(w, http.StatusForbidden, "account is disabled")
 	case errors.Is(err, auth.ErrSessionStore):
@@ -97,7 +97,7 @@ func (h *authHandler) writeAuthError(w http.ResponseWriter, r *http.Request, act
 }
 
 type registerRequest struct {
-	Username    string `json:"username"`
+	Email       string `json:"email"`
 	Password    string `json:"password"`
 	DisplayName string `json:"display_name"`
 }
@@ -110,7 +110,7 @@ func (h *authHandler) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := h.service.Register(r.Context(), req.Username, req.Password, req.DisplayName)
+	user, err := h.service.Register(r.Context(), req.Email, req.Password, req.DisplayName)
 	if err != nil {
 		h.writeAuthError(w, r, "注册用户失败", err)
 		return
@@ -119,7 +119,7 @@ func (h *authHandler) register(w http.ResponseWriter, r *http.Request) {
 }
 
 type loginRequest struct {
-	Username string `json:"username"`
+	Email    string `json:"email"`
 	Password string `json:"password"`
 }
 
@@ -138,7 +138,7 @@ func (h *authHandler) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := h.service.Login(r.Context(), req.Username, req.Password)
+	result, err := h.service.Login(r.Context(), req.Email, req.Password)
 	if err != nil {
 		h.writeAuthError(w, r, "登录失败", err)
 		return

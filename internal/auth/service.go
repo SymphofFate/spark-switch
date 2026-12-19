@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -13,7 +12,7 @@ import (
 // defaultTokenTTL 是未显式配置 Token 有效期时的默认值（7 天）。
 const defaultTokenTTL = 7 * 24 * time.Hour
 
-// 用户不存在时也执行一次 bcrypt 比较，避免通过响应耗时判断用户名是否存在。
+// 用户不存在时也执行一次 bcrypt 比较，避免通过响应耗时判断邮箱是否存在。
 var dummyPasswordHash = func() string {
 	hash, err := bcrypt.GenerateFromPassword([]byte("spark-switch-dummy-password"), bcrypt.DefaultCost)
 	if err != nil {
@@ -69,18 +68,18 @@ type LoginResult struct {
 //
 // 注册只创建用户，不自动签发 Token；前端注册成功后应再调用登录接口。
 // 这样即使后续登录失败，也不会出现“用户已创建但注册请求返回失败”的不一致。
-func (s *Service) Register(ctx context.Context, username, password, displayName string) (User, error) {
+func (s *Service) Register(ctx context.Context, email, password, displayName string) (User, error) {
 	if !s.allowRegistration {
 		return User{}, ErrRegistrationDisabled
 	}
-	username, err := normalizeUsername(username)
+	email, err := normalizeEmail(email)
 	if err != nil {
 		return User{}, err
 	}
 	if err := validatePassword(password); err != nil {
 		return User{}, err
 	}
-	displayName, err = normalizeDisplayName(displayName, username)
+	displayName, err = normalizeDisplayName(displayName, emailLocalPart(email))
 	if err != nil {
 		return User{}, err
 	}
@@ -93,7 +92,7 @@ func (s *Service) Register(ctx context.Context, username, password, displayName 
 	now := s.now().UTC()
 	record := UserRecord{
 		User: User{
-			Username:    username,
+			Email:       email,
 			DisplayName: displayName,
 			Role:        RoleUser,
 			Enabled:     true,
@@ -110,17 +109,21 @@ func (s *Service) Register(ctx context.Context, username, password, displayName 
 	return record.User, nil
 }
 
-// Login 校验用户名密码并签发一个新的 Token。
+// Login 校验邮箱密码并签发一个新的 Token。
 //
-// 用户名不存在和密码错误都返回同一个 ErrInvalidCredentials，避免暴露账号是否存在；
+// 邮箱不存在和密码错误都返回同一个 ErrInvalidCredentials，避免暴露账号是否存在；
 // 被禁用的账号只有在密码正确时才会返回 ErrUserDisabled。
-func (s *Service) Login(ctx context.Context, username, password string) (LoginResult, error) {
-	normalized := strings.ToLower(strings.TrimSpace(username))
-	if normalized == "" || password == "" {
+func (s *Service) Login(ctx context.Context, email, password string) (LoginResult, error) {
+	normalized, normalizeErr := normalizeEmail(email)
+	if normalizeErr != nil || password == "" {
+		// 即使邮箱格式非法或密码为空，也做一次 bcrypt 比较，避免通过耗时判断是否存在。
+		if password != "" {
+			_ = VerifyPassword(dummyPasswordHash, password)
+		}
 		return LoginResult{}, ErrInvalidCredentials
 	}
 
-	record, err := s.users.GetUserByUsername(ctx, normalized)
+	record, err := s.users.GetUserByEmail(ctx, normalized)
 	if err != nil {
 		if errors.Is(err, ErrUserNotFound) {
 			// 执行一次无意义的 bcrypt 比较，使“用户不存在”的耗时接近“密码错误”。
@@ -219,7 +222,7 @@ func (s *Service) GetUser(ctx context.Context, id uint64) (User, error) {
 
 // CreateUserInput 是管理员创建用户时的参数。
 type CreateUserInput struct {
-	Username    string
+	Email       string
 	Password    string
 	DisplayName string
 	Role        string
@@ -228,14 +231,14 @@ type CreateUserInput struct {
 
 // CreateUser 由管理员创建用户，可以指定角色和启用状态。
 func (s *Service) CreateUser(ctx context.Context, input CreateUserInput) (User, error) {
-	username, err := normalizeUsername(input.Username)
+	email, err := normalizeEmail(input.Email)
 	if err != nil {
 		return User{}, err
 	}
 	if err := validatePassword(input.Password); err != nil {
 		return User{}, err
 	}
-	displayName, err := normalizeDisplayName(input.DisplayName, username)
+	displayName, err := normalizeDisplayName(input.DisplayName, emailLocalPart(email))
 	if err != nil {
 		return User{}, err
 	}
@@ -251,7 +254,7 @@ func (s *Service) CreateUser(ctx context.Context, input CreateUserInput) (User, 
 	now := s.now().UTC()
 	record := UserRecord{
 		User: User{
-			Username:    username,
+			Email:       email,
 			DisplayName: displayName,
 			Role:        role,
 			Enabled:     input.Enabled,
@@ -270,6 +273,7 @@ func (s *Service) CreateUser(ctx context.Context, input CreateUserInput) (User, 
 
 // UpdateUserInput 是管理员更新用户时的参数；nil 表示不修改该字段。
 type UpdateUserInput struct {
+	Email       *string
 	DisplayName *string
 	Password    *string
 	Role        *string
@@ -278,11 +282,11 @@ type UpdateUserInput struct {
 
 // UpdateUser 更新用户信息。
 //
-// 禁用账号、修改密码、变更角色都会立即吊销该用户的全部 Token：
-// 会话里保存的是用户信息快照，必须删除旧快照才能让权限变更马上生效。
-// 吊销在写库之前执行，确保不会出现“权限已降级但旧 Token 仍有效”的窗口。
+// 修改邮箱、禁用账号、修改密码、变更角色都会立即吊销该用户的全部 Token：
+// 会话里保存的是用户信息快照，必须删除旧快照才能让变更马上生效。
+// 吊销在写库之前执行，确保不会出现“邮箱已变但旧会话仍有效”的窗口。
 func (s *Service) UpdateUser(ctx context.Context, id uint64, input UpdateUserInput) (User, error) {
-	if input.DisplayName == nil && input.Password == nil && input.Role == nil && input.Enabled == nil {
+	if input.Email == nil && input.DisplayName == nil && input.Password == nil && input.Role == nil && input.Enabled == nil {
 		return User{}, &ValidationError{Message: "no fields to update"}
 	}
 
@@ -294,8 +298,19 @@ func (s *Service) UpdateUser(ctx context.Context, id uint64, input UpdateUserInp
 	changed := false
 	revokeSessions := false
 
+	if input.Email != nil {
+		email, err := normalizeEmail(*input.Email)
+		if err != nil {
+			return User{}, err
+		}
+		if email != record.Email {
+			record.Email = email
+			changed = true
+			revokeSessions = true
+		}
+	}
 	if input.DisplayName != nil {
-		displayName, err := normalizeDisplayName(*input.DisplayName, record.Username)
+		displayName, err := normalizeDisplayName(*input.DisplayName, emailLocalPart(record.Email))
 		if err != nil {
 			return User{}, err
 		}

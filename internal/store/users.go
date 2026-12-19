@@ -18,11 +18,11 @@ type rowScanner interface {
 // 编译期确认 MySQLStore 实现了 auth 包定义的用户存储接口。
 var _ auth.UserStore = (*MySQLStore)(nil)
 
-// mapUserWriteError 把 MySQL 唯一键冲突映射成 auth.ErrUsernameTaken。
+// mapUserWriteError 把 MySQL 唯一键冲突映射成 auth.ErrEmailTaken。
 func mapUserWriteError(err error) error {
 	mapped := mapMySQLError(err)
 	if errors.Is(mapped, ErrDuplicate) {
-		return auth.ErrUsernameTaken
+		return auth.ErrEmailTaken
 	}
 	return mapped
 }
@@ -32,7 +32,7 @@ func scanUserRecord(scanner rowScanner) (auth.UserRecord, error) {
 	var enabled int
 	if err := scanner.Scan(
 		&record.ID,
-		&record.Username,
+		&record.Email,
 		&record.PasswordHash,
 		&record.DisplayName,
 		&record.Role,
@@ -48,7 +48,7 @@ func scanUserRecord(scanner rowScanner) (auth.UserRecord, error) {
 	return record, nil
 }
 
-// CreateUser 插入一个用户并返回主键。用户名重复时返回 auth.ErrUsernameTaken。
+// CreateUser 插入一个用户并返回主键。邮箱重复时返回 auth.ErrEmailTaken。
 func (s *MySQLStore) CreateUser(ctx context.Context, record auth.UserRecord) (uint64, error) {
 	if err := s.ensureReady(); err != nil {
 		return 0, err
@@ -69,10 +69,10 @@ func (s *MySQLStore) CreateUser(ctx context.Context, record auth.UserRecord) (ui
 	}
 
 	result, err := s.db.ExecContext(ctx, `
-		INSERT INTO users (username, password_hash, display_name, role, enabled, created_at, updated_at)
+		INSERT INTO users (email, password_hash, display_name, role, enabled, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 	`,
-		record.Username,
+		record.Email,
 		record.PasswordHash,
 		record.DisplayName,
 		record.Role,
@@ -90,22 +90,22 @@ func (s *MySQLStore) CreateUser(ctx context.Context, record auth.UserRecord) (ui
 	return uint64(id), nil
 }
 
-// GetUserByUsername 按用户名查询用户；不存在时返回 auth.ErrUserNotFound。
-func (s *MySQLStore) GetUserByUsername(ctx context.Context, username string) (auth.UserRecord, error) {
+// GetUserByEmail 按邮箱查询用户；不存在时返回 auth.ErrUserNotFound。
+func (s *MySQLStore) GetUserByEmail(ctx context.Context, email string) (auth.UserRecord, error) {
 	if err := s.ensureReady(); err != nil {
 		return auth.UserRecord{}, err
 	}
 
 	record, err := scanUserRecord(s.db.QueryRowContext(ctx, `
-		SELECT id, username, password_hash, display_name, role, enabled, created_at, updated_at
+		SELECT id, email, password_hash, display_name, role, enabled, created_at, updated_at
 		FROM users
-		WHERE username = ?
-	`, username))
+		WHERE email = ?
+	`, email))
 	if errors.Is(err, sql.ErrNoRows) {
 		return auth.UserRecord{}, auth.ErrUserNotFound
 	}
 	if err != nil {
-		return auth.UserRecord{}, fmt.Errorf("查询用户 username=%q: %w", username, err)
+		return auth.UserRecord{}, fmt.Errorf("查询用户 email=%q: %w", email, err)
 	}
 	return record, nil
 }
@@ -117,7 +117,7 @@ func (s *MySQLStore) GetUserByID(ctx context.Context, id uint64) (auth.UserRecor
 	}
 
 	record, err := scanUserRecord(s.db.QueryRowContext(ctx, `
-		SELECT id, username, password_hash, display_name, role, enabled, created_at, updated_at
+		SELECT id, email, password_hash, display_name, role, enabled, created_at, updated_at
 		FROM users
 		WHERE id = ?
 	`, id))
@@ -137,7 +137,7 @@ func (s *MySQLStore) ListUsers(ctx context.Context) ([]auth.UserRecord, error) {
 	}
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, username, password_hash, display_name, role, enabled, created_at, updated_at
+		SELECT id, email, password_hash, display_name, role, enabled, created_at, updated_at
 		FROM users
 		ORDER BY id
 	`)
@@ -175,10 +175,10 @@ func (s *MySQLStore) UpdateUser(ctx context.Context, record auth.UserRecord) err
 
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE users
-		SET username = ?, password_hash = ?, display_name = ?, role = ?, enabled = ?, updated_at = ?
+		SET email = ?, password_hash = ?, display_name = ?, role = ?, enabled = ?, updated_at = ?
 		WHERE id = ?
 	`,
-		record.Username,
+		record.Email,
 		record.PasswordHash,
 		record.DisplayName,
 		record.Role,

@@ -25,8 +25,8 @@ func (s *memoryUserStore) CreateUser(_ context.Context, record UserRecord) (uint
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, existing := range s.users {
-		if existing.Username == record.Username {
-			return 0, ErrUsernameTaken
+		if existing.Email == record.Email {
+			return 0, ErrEmailTaken
 		}
 	}
 	s.nextID++
@@ -35,11 +35,11 @@ func (s *memoryUserStore) CreateUser(_ context.Context, record UserRecord) (uint
 	return record.ID, nil
 }
 
-func (s *memoryUserStore) GetUserByUsername(_ context.Context, username string) (UserRecord, error) {
+func (s *memoryUserStore) GetUserByEmail(_ context.Context, email string) (UserRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, record := range s.users {
-		if record.Username == username {
+		if record.Email == email {
 			return record, nil
 		}
 	}
@@ -78,8 +78,8 @@ func (s *memoryUserStore) UpdateUser(_ context.Context, record UserRecord) error
 		return ErrUserNotFound
 	}
 	for id, existing := range s.users {
-		if id != record.ID && existing.Username == record.Username {
-			return ErrUsernameTaken
+		if id != record.ID && existing.Email == record.Email {
+			return ErrEmailTaken
 		}
 	}
 	s.users[record.ID] = record
@@ -169,18 +169,18 @@ func newTestService(t *testing.T, allowRegistration bool) (*Service, *memoryUser
 func TestRegister(t *testing.T) {
 	service, users, _ := newTestService(t, true)
 
-	user, err := service.Register(context.Background(), "  Alice  ", "password123", "")
+	user, err := service.Register(context.Background(), "  Alice@Example.COM  ", "password123", "")
 	if err != nil {
 		t.Fatalf("Register() 返回错误: %v", err)
 	}
 	if user.ID == 0 {
 		t.Fatal("Register() 应返回用户 id")
 	}
-	if user.Username != "alice" {
-		t.Fatalf("username = %q，期望 alice", user.Username)
+	if user.Email != "alice@example.com" {
+		t.Fatalf("email = %q，期望规范化为小写 alice@example.com", user.Email)
 	}
 	if user.DisplayName != "alice" {
-		t.Fatalf("display_name 为空时应回退为用户名，实际 %q", user.DisplayName)
+		t.Fatalf("display_name 为空时应回退为邮箱 @ 前面的部分，实际 %q", user.DisplayName)
 	}
 	if user.Role != RoleUser || !user.Enabled {
 		t.Fatalf("注册用户默认状态不符合预期: %+v", user)
@@ -197,8 +197,8 @@ func TestRegister(t *testing.T) {
 		t.Fatal("保存的密码哈希无法校验原密码")
 	}
 
-	if _, err := service.Register(context.Background(), "alice", "password123", ""); !errors.Is(err, ErrUsernameTaken) {
-		t.Fatalf("重复注册错误 = %v，期望 ErrUsernameTaken", err)
+	if _, err := service.Register(context.Background(), "ALICE@example.com", "password123", ""); !errors.Is(err, ErrEmailTaken) {
+		t.Fatalf("重复注册错误 = %v，期望 ErrEmailTaken", err)
 	}
 }
 
@@ -207,22 +207,22 @@ func TestRegisterValidation(t *testing.T) {
 
 	cases := []struct {
 		name      string
-		username  string
+		email     string
 		password  string
 		wantError bool
 	}{
-		{name: "用户名太短", username: "ab", password: "password123", wantError: true},
-		{name: "用户名太长", username: strings.Repeat("a", 33), password: "password123", wantError: true},
-		{name: "用户名含非法字符", username: "bad name", password: "password123", wantError: true},
-		{name: "用户名以符号开头", username: ".alice", password: "password123", wantError: true},
-		{name: "密码太短", username: "alice", password: "short", wantError: true},
-		{name: "密码超过 bcrypt 上限", username: "alice", password: strings.Repeat("x", 73), wantError: true},
-		{name: "合法用户名和密码", username: "valid.user_1-2", password: "password123", wantError: false},
+		{name: "邮箱缺少 @", email: "not-an-email", password: "password123", wantError: true},
+		{name: "邮箱带显示名", email: "Alice <alice@example.com>", password: "password123", wantError: true},
+		{name: "邮箱含空格", email: "alice @example.com", password: "password123", wantError: true},
+		{name: "邮箱过长", email: strings.Repeat("a", 250) + "@example.com", password: "password123", wantError: true},
+		{name: "密码太短", email: "alice@example.com", password: "short", wantError: true},
+		{name: "密码超过 bcrypt 上限", email: "alice@example.com", password: strings.Repeat("x", 73), wantError: true},
+		{name: "合法邮箱和密码", email: "valid.user+tag@example.com", password: "password123", wantError: false},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := service.Register(context.Background(), tc.username, tc.password, "")
+			_, err := service.Register(context.Background(), tc.email, tc.password, "")
 			if tc.wantError {
 				var validation *ValidationError
 				if !errors.As(err, &validation) {
@@ -239,7 +239,7 @@ func TestRegisterValidation(t *testing.T) {
 
 func TestRegisterDisabled(t *testing.T) {
 	service, _, _ := newTestService(t, false)
-	if _, err := service.Register(context.Background(), "alice", "password123", ""); !errors.Is(err, ErrRegistrationDisabled) {
+	if _, err := service.Register(context.Background(), "alice@example.com", "password123", ""); !errors.Is(err, ErrRegistrationDisabled) {
 		t.Fatalf("错误 = %v，期望 ErrRegistrationDisabled", err)
 	}
 }
@@ -248,12 +248,12 @@ func TestLoginAndAuthenticate(t *testing.T) {
 	service, _, sessions := newTestService(t, true)
 	ctx := context.Background()
 
-	registered, err := service.Register(ctx, "alice", "password123", "Alice")
+	registered, err := service.Register(ctx, "alice@example.com", "password123", "Alice")
 	if err != nil {
 		t.Fatalf("Register() 返回错误: %v", err)
 	}
 
-	result, err := service.Login(ctx, " ALICE ", "password123")
+	result, err := service.Login(ctx, " ALICE@Example.com ", "password123")
 	if err != nil {
 		t.Fatalf("Login() 返回错误: %v", err)
 	}
@@ -274,15 +274,18 @@ func TestLoginAndAuthenticate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Authenticate() 返回错误: %v", err)
 	}
-	if authenticated.ID != registered.ID || authenticated.Username != "alice" {
+	if authenticated.ID != registered.ID || authenticated.Email != "alice@example.com" {
 		t.Fatalf("Authenticate() 用户 = %+v", authenticated)
 	}
 
-	if _, err := service.Login(ctx, "alice", "wrong-password"); !errors.Is(err, ErrInvalidCredentials) {
+	if _, err := service.Login(ctx, "alice@example.com", "wrong-password"); !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("密码错误错误 = %v，期望 ErrInvalidCredentials", err)
 	}
-	if _, err := service.Login(ctx, "ghost", "password123"); !errors.Is(err, ErrInvalidCredentials) {
+	if _, err := service.Login(ctx, "ghost@example.com", "password123"); !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("用户不存在错误 = %v，期望 ErrInvalidCredentials", err)
+	}
+	if _, err := service.Login(ctx, "not-an-email", "password123"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("非法邮箱登录错误 = %v，期望 ErrInvalidCredentials", err)
 	}
 	if _, err := service.Authenticate(ctx, "unknown-token"); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("未知 Token 错误 = %v，期望 ErrSessionNotFound", err)
@@ -291,8 +294,8 @@ func TestLoginAndAuthenticate(t *testing.T) {
 		t.Fatalf("空 Token 错误 = %v，期望 ErrSessionNotFound", err)
 	}
 
-	// 两个用户各自登录，Token 互不影响。
-	second, err := service.Login(ctx, "alice", "password123")
+	// 两次登录使用同一个账号，Token 互不影响。
+	second, err := service.Login(ctx, "alice@example.com", "password123")
 	if err != nil {
 		t.Fatalf("第二次 Login() 返回错误: %v", err)
 	}
@@ -309,22 +312,20 @@ func TestLoginDisabledUser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HashPassword() 返回错误: %v", err)
 	}
-	id, err := users.CreateUser(ctx, UserRecord{
+	if _, err := users.CreateUser(ctx, UserRecord{
 		User: User{
-			Username:    "disabled",
+			Email:       "disabled@example.com",
 			DisplayName: "Disabled",
 			Role:        RoleUser,
 			Enabled:     false,
 			CreatedAt:   time.Now().UTC(),
 		},
 		PasswordHash: hash,
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatalf("CreateUser() 返回错误: %v", err)
 	}
-	_ = id
 
-	if _, err := service.Login(ctx, "disabled", "password123"); !errors.Is(err, ErrUserDisabled) {
+	if _, err := service.Login(ctx, "disabled@example.com", "password123"); !errors.Is(err, ErrUserDisabled) {
 		t.Fatalf("禁用用户登录错误 = %v，期望 ErrUserDisabled", err)
 	}
 }
@@ -332,17 +333,17 @@ func TestLoginDisabledUser(t *testing.T) {
 func TestSessionStoreErrorsAreClassified(t *testing.T) {
 	service, _, sessions := newTestService(t, true)
 	ctx := context.Background()
-	if _, err := service.Register(ctx, "alice", "password123", ""); err != nil {
+	if _, err := service.Register(ctx, "alice@example.com", "password123", ""); err != nil {
 		t.Fatalf("Register() 返回错误: %v", err)
 	}
 
 	sessions.saveErr = errors.New("redis is down")
-	if _, err := service.Login(ctx, "alice", "password123"); !errors.Is(err, ErrSessionStore) {
+	if _, err := service.Login(ctx, "alice@example.com", "password123"); !errors.Is(err, ErrSessionStore) {
 		t.Fatalf("保存会话失败错误 = %v，期望 ErrSessionStore", err)
 	}
 	sessions.saveErr = nil
 
-	result, err := service.Login(ctx, "alice", "password123")
+	result, err := service.Login(ctx, "alice@example.com", "password123")
 	if err != nil {
 		t.Fatalf("Login() 返回错误: %v", err)
 	}
@@ -354,7 +355,7 @@ func TestSessionStoreErrorsAreClassified(t *testing.T) {
 	sessions.getErr = nil
 
 	// Redis 中保存的值若显示用户已被禁用，也按无效会话处理。
-	sessions.sessions[result.Token] = User{ID: result.User.ID, Username: "alice", Enabled: false}
+	sessions.sessions[result.Token] = User{ID: result.User.ID, Email: "alice@example.com", Enabled: false}
 	if _, err := service.Authenticate(ctx, result.Token); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("禁用用户快照错误 = %v，期望 ErrSessionNotFound", err)
 	}
@@ -363,10 +364,10 @@ func TestSessionStoreErrorsAreClassified(t *testing.T) {
 func TestLogout(t *testing.T) {
 	service, _, sessions := newTestService(t, true)
 	ctx := context.Background()
-	if _, err := service.Register(ctx, "alice", "password123", ""); err != nil {
+	if _, err := service.Register(ctx, "alice@example.com", "password123", ""); err != nil {
 		t.Fatalf("Register() 返回错误: %v", err)
 	}
-	result, err := service.Login(ctx, "alice", "password123")
+	result, err := service.Login(ctx, "alice@example.com", "password123")
 	if err != nil {
 		t.Fatalf("Login() 返回错误: %v", err)
 	}
@@ -387,7 +388,7 @@ func TestAdminCreateUser(t *testing.T) {
 	ctx := context.Background()
 
 	user, err := service.CreateUser(ctx, CreateUserInput{
-		Username:    "Admin",
+		Email:       "Admin@Example.com",
 		Password:    "password123",
 		DisplayName: "",
 		Role:        " ADMIN ",
@@ -396,11 +397,11 @@ func TestAdminCreateUser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser() 返回错误: %v", err)
 	}
-	if user.Username != "admin" || user.Role != RoleAdmin || !user.Enabled {
+	if user.Email != "admin@example.com" || user.Role != RoleAdmin || !user.Enabled {
 		t.Fatalf("管理员用户不符合预期: %+v", user)
 	}
 	if user.DisplayName != "admin" {
-		t.Fatalf("display_name = %q，期望回退为 username", user.DisplayName)
+		t.Fatalf("display_name = %q，期望回退为邮箱 @ 前面的部分", user.DisplayName)
 	}
 	record, err := users.GetUserByID(ctx, user.ID)
 	if err != nil {
@@ -411,7 +412,7 @@ func TestAdminCreateUser(t *testing.T) {
 	}
 
 	if _, err := service.CreateUser(ctx, CreateUserInput{
-		Username: "bob", Password: "password123", Role: "root", Enabled: true,
+		Email: "bob@example.com", Password: "password123", Role: "root", Enabled: true,
 	}); err == nil {
 		t.Fatal("非法角色应返回 ValidationError")
 	}
@@ -421,16 +422,16 @@ func TestUpdateUserRevokesSessions(t *testing.T) {
 	service, _, sessions := newTestService(t, true)
 	ctx := context.Background()
 
-	newUserWithTokens := func(t *testing.T, username string) (User, []LoginResult) {
+	newUserWithTokens := func(t *testing.T, email string) (User, []LoginResult) {
 		t.Helper()
-		if _, err := service.Register(ctx, username, "password123", ""); err != nil {
+		if _, err := service.Register(ctx, email, "password123", ""); err != nil {
 			t.Fatalf("Register() 返回错误: %v", err)
 		}
-		first, err := service.Login(ctx, username, "password123")
+		first, err := service.Login(ctx, email, "password123")
 		if err != nil {
 			t.Fatalf("Login() 返回错误: %v", err)
 		}
-		second, err := service.Login(ctx, username, "password123")
+		second, err := service.Login(ctx, email, "password123")
 		if err != nil {
 			t.Fatalf("Login() 返回错误: %v", err)
 		}
@@ -438,7 +439,7 @@ func TestUpdateUserRevokesSessions(t *testing.T) {
 	}
 
 	t.Run("修改展示名不吊销会话", func(t *testing.T) {
-		user, logins := newUserWithTokens(t, "rename-user")
+		user, logins := newUserWithTokens(t, "rename-user@example.com")
 		newName := "New Name"
 		updated, err := service.UpdateUser(ctx, user.ID, UpdateUserInput{DisplayName: &newName})
 		if err != nil {
@@ -452,8 +453,31 @@ func TestUpdateUserRevokesSessions(t *testing.T) {
 		}
 	})
 
+	t.Run("修改邮箱吊销会话并改变登录标识", func(t *testing.T) {
+		user, logins := newUserWithTokens(t, "old-email@example.com")
+		newEmail := "New-Email@Example.com"
+		updated, err := service.UpdateUser(ctx, user.ID, UpdateUserInput{Email: &newEmail})
+		if err != nil {
+			t.Fatalf("UpdateUser() 返回错误: %v", err)
+		}
+		if updated.Email != "new-email@example.com" {
+			t.Fatalf("email = %q，期望规范化为 new-email@example.com", updated.Email)
+		}
+		for _, login := range logins {
+			if _, err := service.Authenticate(ctx, login.Token); !errors.Is(err, ErrSessionNotFound) {
+				t.Fatalf("修改邮箱后 Token 应失效，错误 = %v", err)
+			}
+		}
+		if _, err := service.Login(ctx, "old-email@example.com", "password123"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("旧邮箱登录错误 = %v，期望 ErrInvalidCredentials", err)
+		}
+		if _, err := service.Login(ctx, "new-email@example.com", "password123"); err != nil {
+			t.Fatalf("新邮箱登录失败: %v", err)
+		}
+	})
+
 	t.Run("禁用用户吊销全部会话", func(t *testing.T) {
-		user, logins := newUserWithTokens(t, "disable-user")
+		user, logins := newUserWithTokens(t, "disable-user@example.com")
 		disabled := false
 		updated, err := service.UpdateUser(ctx, user.ID, UpdateUserInput{Enabled: &disabled})
 		if err != nil {
@@ -467,13 +491,13 @@ func TestUpdateUserRevokesSessions(t *testing.T) {
 				t.Fatalf("禁用后 Token 应失效，错误 = %v", err)
 			}
 		}
-		if _, err := service.Login(ctx, "disable-user", "password123"); !errors.Is(err, ErrUserDisabled) {
+		if _, err := service.Login(ctx, "disable-user@example.com", "password123"); !errors.Is(err, ErrUserDisabled) {
 			t.Fatalf("禁用用户登录错误 = %v，期望 ErrUserDisabled", err)
 		}
 	})
 
 	t.Run("修改密码吊销全部会话", func(t *testing.T) {
-		user, logins := newUserWithTokens(t, "password-user")
+		user, logins := newUserWithTokens(t, "password-user@example.com")
 		newPassword := "new-password-456"
 		if _, err := service.UpdateUser(ctx, user.ID, UpdateUserInput{Password: &newPassword}); err != nil {
 			t.Fatalf("UpdateUser() 返回错误: %v", err)
@@ -483,16 +507,16 @@ func TestUpdateUserRevokesSessions(t *testing.T) {
 				t.Fatalf("改密后 Token 应失效，错误 = %v", err)
 			}
 		}
-		if _, err := service.Login(ctx, "password-user", "password123"); !errors.Is(err, ErrInvalidCredentials) {
+		if _, err := service.Login(ctx, "password-user@example.com", "password123"); !errors.Is(err, ErrInvalidCredentials) {
 			t.Fatalf("旧密码登录错误 = %v，期望 ErrInvalidCredentials", err)
 		}
-		if _, err := service.Login(ctx, "password-user", newPassword); err != nil {
+		if _, err := service.Login(ctx, "password-user@example.com", newPassword); err != nil {
 			t.Fatalf("新密码登录失败: %v", err)
 		}
 	})
 
 	t.Run("变更角色吊销全部会话", func(t *testing.T) {
-		user, logins := newUserWithTokens(t, "role-user")
+		user, logins := newUserWithTokens(t, "role-user@example.com")
 		admin := RoleAdmin
 		updated, err := service.UpdateUser(ctx, user.ID, UpdateUserInput{Role: &admin})
 		if err != nil {
@@ -509,7 +533,7 @@ func TestUpdateUserRevokesSessions(t *testing.T) {
 	})
 
 	t.Run("值未变化时不吊销会话", func(t *testing.T) {
-		user, logins := newUserWithTokens(t, "noop-user")
+		user, logins := newUserWithTokens(t, "noop-user@example.com")
 		name := user.DisplayName
 		if _, err := service.UpdateUser(ctx, user.ID, UpdateUserInput{DisplayName: &name}); err != nil {
 			t.Fatalf("UpdateUser() 返回错误: %v", err)
@@ -528,7 +552,7 @@ func TestUpdateUserRevokesSessions(t *testing.T) {
 	})
 
 	t.Run("吊销失败时不修改用户", func(t *testing.T) {
-		user, _ := newUserWithTokens(t, "fail-user")
+		user, _ := newUserWithTokens(t, "fail-user@example.com")
 		// 用一个会在 DeleteAll 时失败的会话存储包装一下。
 		failing := &deleteAllFailingStore{SessionStore: sessions}
 		failingService := NewService(service.users, failing, ServiceOptions{TokenTTL: time.Hour})
@@ -546,7 +570,7 @@ func TestUpdateUserRevokesSessions(t *testing.T) {
 	})
 
 	t.Run("删除用户吊销会话并删除记录", func(t *testing.T) {
-		user, logins := newUserWithTokens(t, "delete-user")
+		user, logins := newUserWithTokens(t, "delete-user@example.com")
 		if err := service.DeleteUser(ctx, user.ID); err != nil {
 			t.Fatalf("DeleteUser() 返回错误: %v", err)
 		}
@@ -576,10 +600,10 @@ func (s *deleteAllFailingStore) DeleteAll(context.Context, uint64) error {
 func TestListUsers(t *testing.T) {
 	service, _, _ := newTestService(t, true)
 	ctx := context.Background()
-	if _, err := service.Register(ctx, "alice", "password123", ""); err != nil {
+	if _, err := service.Register(ctx, "alice@example.com", "password123", ""); err != nil {
 		t.Fatalf("Register() 返回错误: %v", err)
 	}
-	if _, err := service.Register(ctx, "bob", "password123", ""); err != nil {
+	if _, err := service.Register(ctx, "bob@example.com", "password123", ""); err != nil {
 		t.Fatalf("Register() 返回错误: %v", err)
 	}
 
@@ -587,7 +611,7 @@ func TestListUsers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListUsers() 返回错误: %v", err)
 	}
-	if len(users) != 2 || users[0].Username != "alice" || users[1].Username != "bob" {
+	if len(users) != 2 || users[0].Email != "alice@example.com" || users[1].Email != "bob@example.com" {
 		t.Fatalf("ListUsers() = %+v，期望按 id 排序的 alice、bob", users)
 	}
 }

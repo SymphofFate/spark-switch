@@ -15,6 +15,7 @@ import (
 const (
 	testClientToken  = "client-test-token"
 	testUserPassword = "test-password-123"
+	testUserEmail    = "test@example.com"
 )
 
 // memUserStore 是 auth.UserStore 的内存实现，用于 HTTP 层测试。
@@ -32,8 +33,8 @@ func (s *memUserStore) CreateUser(_ context.Context, record auth.UserRecord) (ui
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, existing := range s.users {
-		if existing.Username == record.Username {
-			return 0, auth.ErrUsernameTaken
+		if existing.Email == record.Email {
+			return 0, auth.ErrEmailTaken
 		}
 	}
 	s.nextID++
@@ -48,11 +49,11 @@ func (s *memUserStore) CreateUser(_ context.Context, record auth.UserRecord) (ui
 	return record.ID, nil
 }
 
-func (s *memUserStore) GetUserByUsername(_ context.Context, username string) (auth.UserRecord, error) {
+func (s *memUserStore) GetUserByEmail(_ context.Context, email string) (auth.UserRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, record := range s.users {
-		if record.Username == username {
+		if record.Email == email {
 			return record, nil
 		}
 	}
@@ -91,8 +92,8 @@ func (s *memUserStore) UpdateUser(_ context.Context, record auth.UserRecord) err
 		return auth.ErrUserNotFound
 	}
 	for id, existing := range s.users {
-		if id != record.ID && existing.Username == record.Username {
-			return auth.ErrUsernameTaken
+		if id != record.ID && existing.Email == record.Email {
+			return auth.ErrEmailTaken
 		}
 	}
 	s.users[record.ID] = record
@@ -222,7 +223,7 @@ func newTestAuthEnv(t *testing.T) *testAuthEnv {
 	})
 
 	user, err := service.CreateUser(context.Background(), auth.CreateUserInput{
-		Username:    "test-user",
+		Email:       testUserEmail,
 		Password:    testUserPassword,
 		DisplayName: "Test User",
 		Role:        auth.RoleUser,
@@ -250,26 +251,26 @@ func newTestAuthService(t *testing.T) *auth.Service {
 }
 
 // createUser 通过服务创建一个用户。
-func (e *testAuthEnv) createUser(t *testing.T, username, password, role string, enabled bool) auth.User {
+func (e *testAuthEnv) createUser(t *testing.T, email, password, role string, enabled bool) auth.User {
 	t.Helper()
 	user, err := e.service.CreateUser(context.Background(), auth.CreateUserInput{
-		Username: username,
+		Email:    email,
 		Password: password,
 		Role:     role,
 		Enabled:  enabled,
 	})
 	if err != nil {
-		t.Fatalf("创建测试用户 %q 失败: %v", username, err)
+		t.Fatalf("创建测试用户 %q 失败: %v", email, err)
 	}
 	return user
 }
 
 // login 调用登录服务并返回登录结果。
-func (e *testAuthEnv) login(t *testing.T, username, password string) auth.LoginResult {
+func (e *testAuthEnv) login(t *testing.T, email, password string) auth.LoginResult {
 	t.Helper()
-	result, err := e.service.Login(context.Background(), username, password)
+	result, err := e.service.Login(context.Background(), email, password)
 	if err != nil {
-		t.Fatalf("测试用户 %q 登录失败: %v", username, err)
+		t.Fatalf("测试用户 %q 登录失败: %v", email, err)
 	}
 	return result
 }
