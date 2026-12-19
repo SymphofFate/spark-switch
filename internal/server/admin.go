@@ -61,6 +61,7 @@ func (h *adminHandler) register(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /admin/models", h.listModels)
 	mux.HandleFunc("POST /admin/models", h.createModel)
+	mux.HandleFunc("POST /admin/models/test", h.testModel)
 	mux.HandleFunc("PATCH /admin/models/{id}", h.updateModel)
 	mux.HandleFunc("DELETE /admin/models/{id}", h.deleteModel)
 }
@@ -80,6 +81,7 @@ type modelResponse struct {
 	UpstreamModel string `json:"upstream_model"`
 	UpstreamID    uint64 `json:"upstream_id"`
 	Enabled       bool   `json:"enabled"`
+	Status        string `json:"status"`
 }
 
 func toUpstreamResponse(upstream store.AIUpstream) upstreamResponse {
@@ -94,12 +96,17 @@ func toUpstreamResponse(upstream store.AIUpstream) upstreamResponse {
 }
 
 func toModelResponse(model store.AIModel) modelResponse {
+	status := "disabled"
+	if model.Enabled {
+		status = "enabled"
+	}
 	return modelResponse{
 		ID:            model.ID,
 		ModelCode:     model.ModelCode,
 		UpstreamModel: model.UpstreamModel,
 		UpstreamID:    model.UpstreamID,
 		Enabled:       model.Enabled,
+		Status:        status,
 	}
 }
 

@@ -101,6 +101,19 @@ func TestEmbeddedAIConfigMigrations(t *testing.T) {
 	}
 }
 
+func TestNormalizeModelUpstreamName(t *testing.T) {
+	// 旧版本服务或手工 SQL 写入的模型可能没有 upstream_model，此时回退为 model_code。
+	got := normalizeModelUpstreamName(AIModel{ModelCode: "deepseek-flash"})
+	if got.UpstreamModel != "deepseek-flash" {
+		t.Fatalf("空 upstream_model 回退结果 = %q，期望 deepseek-flash", got.UpstreamModel)
+	}
+
+	got = normalizeModelUpstreamName(AIModel{ModelCode: "promo", UpstreamModel: "gpt-4o-mini"})
+	if got.UpstreamModel != "gpt-4o-mini" {
+		t.Fatalf("已有 upstream_model 被改写为 %q", got.UpstreamModel)
+	}
+}
+
 func TestOpenMySQLRejectsEmptyDSN(t *testing.T) {
 	if _, err := OpenMySQL(context.Background(), ""); err == nil {
 		t.Fatal("空 DSN 期望返回错误")

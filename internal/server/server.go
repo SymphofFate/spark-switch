@@ -86,6 +86,9 @@ func NewHandler(deps Dependencies) http.Handler {
 	// 新增的接口只要注册到 apiMux 上，就自动受保护。
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("GET /v1/ping", handlePing)
+	if deps.AdminStore != nil {
+		apiMux.HandleFunc("GET /v1/models", handleAvailableModels(deps.AdminStore, deps.Logger))
+	}
 	apiMux.HandleFunc("POST /v1/chat/completions", handleChatCompletions(deps.ModelRouter, deps.Logger))
 	mux.Handle("/v1/", requireAPIKey(deps.Authenticator)(apiMux))
 

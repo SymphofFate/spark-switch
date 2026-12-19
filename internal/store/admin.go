@@ -212,6 +212,7 @@ func (s *MySQLStore) ListModels(ctx context.Context) ([]AIModel, error) {
 			return nil, fmt.Errorf("读取 ai_models: %w", err)
 		}
 		model.Enabled = enabled != 0
+		model = normalizeModelUpstreamName(model)
 		models = append(models, model)
 	}
 	if err := rows.Err(); err != nil {
@@ -240,6 +241,7 @@ func (s *MySQLStore) GetModel(ctx context.Context, id uint64) (AIModel, error) {
 		return AIModel{}, fmt.Errorf("查询 ai_models id=%d: %w", id, err)
 	}
 	model.Enabled = enabled != 0
+	model = normalizeModelUpstreamName(model)
 	return model, nil
 }
 

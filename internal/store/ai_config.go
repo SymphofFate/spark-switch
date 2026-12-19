@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // AIUpstream 是从数据库加载的一个上游 AI 服务配置。
@@ -27,6 +28,15 @@ type AIModel struct {
 	UpstreamModel string
 	UpstreamID    uint64
 	Enabled       bool
+}
+
+// normalizeModelUpstreamName 兼容旧版本服务或手工 SQL 写入的记录：
+// 如果 upstream_model 为空，则沿用 model_code，避免路由构建因历史数据失败。
+func normalizeModelUpstreamName(model AIModel) AIModel {
+	if strings.TrimSpace(model.UpstreamModel) == "" {
+		model.UpstreamModel = model.ModelCode
+	}
+	return model
 }
 
 // AIConfig 是启动时从 MySQL 加载的 AI 配置快照。
@@ -101,6 +111,7 @@ func (s *MySQLStore) LoadAIConfig(ctx context.Context) (AIConfig, error) {
 			return AIConfig{}, fmt.Errorf("读取 ai_models: %w", err)
 		}
 		model.Enabled = enabled != 0
+		model = normalizeModelUpstreamName(model)
 		config.Models = append(config.Models, model)
 	}
 	if err := modelRows.Err(); err != nil {

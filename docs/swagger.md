@@ -38,8 +38,8 @@
 | Tag | 前缀 | 用途 | 鉴权 |
 | --- | --- | --- | --- |
 | Health | `/healthz` | 运维存活探针 | 无 |
-| Client API | `/v1` | 客户端调用模型 | `SPARK_API_KEY` |
-| Admin API | `/admin` | 配置上游 API 与模型路由 | `SPARK_ADMIN_API_KEY` |
+| Client API | `/v1` | 客户端调用模型、查询可用模型 | `SPARK_API_KEY` |
+| Admin API | `/admin` | 配置上游 API、模型路由并测试模型 | `SPARK_ADMIN_API_KEY` |
 
 ### 1.2 端点列表
 
@@ -47,6 +47,7 @@
 | --- | --- | --- | --- | --- | --- |
 | `GET` | `/healthz` | Health | `healthz` | 无 | 存活检查 |
 | `GET` | `/v1/ping` | Client API | `ping` | ClientAPIKey | 鉴权调试 |
+| `GET` | `/v1/models` | Client API | `listAvailableModels` | ClientAPIKey | 可用的启用模型，按上游分组 |
 | `POST` | `/v1/chat/completions` | Client API | `chatCompletions` | ClientAPIKey | 聊天代理，支持 JSON 与 SSE |
 | `GET` | `/admin/upstreams` | Admin API | `listUpstreams` | AdminAPIKey | 上游列表（含禁用） |
 | `POST` | `/admin/upstreams` | Admin API | `createUpstream` | AdminAPIKey | 新增上游 |
@@ -54,8 +55,9 @@
 | `DELETE` | `/admin/upstreams/{id}` | Admin API | `deleteUpstream` | AdminAPIKey | 删除上游 |
 | `GET` | `/admin/models` | Admin API | `listModels` | AdminAPIKey | 模型路由列表（含禁用） |
 | `POST` | `/admin/models` | Admin API | `createModel` | AdminAPIKey | 新增模型路由 |
-| `PATCH` | `/admin/models/{id}` | Admin API | `updateModel` | AdminAPIKey | 部分更新模型路由 |
+| `PATCH` | `/admin/models/{id}` | Admin API | `updateModel` | AdminAPIKey | 部分更新模型路由（含启用/禁用） |
 | `DELETE` | `/admin/models/{id}` | Admin API | `deleteModel` | AdminAPIKey | 删除模型路由 |
+| `POST` | `/admin/models/test` | Admin API | `testModel` | AdminAPIKey | 测试指定上游模型能否返回 OK |
 
 ### 1.3 路径与状态码约定
 
@@ -191,7 +193,7 @@ X-Request-ID: 6f1f0f1a8e874f03bfef0f8b1f0f1a8e
 
 ## 5. 客户端 API
 
-客户端接口统一挂在 `/v1/` 下，需要客户端 Key。目前只有两个接口：鉴权调试和聊天代理。
+客户端接口统一挂在 `/v1/` 下，需要客户端 Key。目前有三个接口：鉴权调试、可用模型列表和聊天代理。
 
 ### 5.1 GET /v1/ping
 
@@ -223,7 +225,64 @@ curl.exe -H "Authorization: Bearer $clientKey" http://localhost:8080/v1/ping
 
 ---
 
-### 5.2 POST /v1/chat/completions
+### 5.2 GET /v1/models
+
+**Tag**: Client API · **操作 ID**: `listAvailableModels` · **鉴权**: ClientAPIKey
+
+返回当前客户端可用的模型，按上游分组。只包含 `enabled=true` 的上游，以及这些上游下 `enabled=true` 的模型；没有可用模型的上游不返回空分组。上游的 `base_url` 和 `api_key` 不会返回。
+
+**请求**
+
+```powershell
+$clientKey = '<SPARK_API_KEY>'
+curl.exe -H "Authorization: Bearer $clientKey" http://localhost:8080/v1/models
+```
+
+**响应**
+
+| 状态码 | 响应模型 | 说明 |
+| --- | --- | --- |
+| `200` | [AvailableModelListResponse](#availablemodellistresponse) | 可用的启用模型，按上游分组 |
+| `401` | [ErrorResponse](#errorresponse) | 客户端 Key 缺失或无效 |
+| `500` | [ErrorResponse](#errorresponse) | 查询失败 |
+
+**响应示例**
+
+```json
+{
+  "upstreams": [
+    {
+      "id": 1,
+      "name": "deepseek",
+      "protocol": "openai",
+      "models": [
+        {
+          "model_code": "deepseek-flash",
+          "upstream_model": "deepseek-flash"
+        },
+        {
+          "model_code": "deepseek-v4-pro",
+          "upstream_model": "deepseek-v4-pro"
+        }
+      ]
+    }
+  ]
+}
+```
+
+没有可用模型时返回：
+
+```json
+{
+  "upstreams": []
+}
+```
+
+> 多个 `model_code` 可以指向同一个 `upstream_model`；列表中会全部展示。前端把 `model_code` 作为聊天请求的 `model` 字段。
+
+---
+
+### 5.3 POST /v1/chat/completions
 
 **Tag**: Client API · **操作 ID**: `chatCompletions` · **鉴权**: ClientAPIKey
 
@@ -393,7 +452,8 @@ data: [DONE]
 | 排序 | 按 `id` 升序 |
 | 分页 | 当前没有分页，一次返回全部记录 |
 | 创建默认值 | `enabled` 默认 `true`；上游 `protocol` 默认 `openai`；模型 `upstream_model` 缺省等于 `model_code` |
-| 模型映射 | `model_code` 是客户端展示/请求模型代号；`upstream_model` 是实际发给上游的模型名；多个 `model_code` 可以映射到同一个 `upstream_model` |
+| 模型映射 | `model_code` 是客户端展示/请求模型代号；`upstream_model` 是实际发给上游的模型名；多个 `model_code` 可以映射到同一个 `upstream_model`；数据库中历史空值在读取时按 `model_code` 回退 |
+| 模型状态 | 模型响应中的 `enabled` 可写，`status` 是派生只读字段（`enabled` / `disabled`）；用 `PATCH /admin/models/{id}` 传 `{"enabled":false}` 禁用、`{"enabled":true}` 启用；`DELETE /admin/models/{id}` 删除模型 |
 | 部分更新 | `PATCH` 只更新请求中出现的字段，至少要传一个字段，否则返回 `400 no fields to update` |
 | 上游 `api_key` | 只写不读：创建/更新时可传，任何响应都不会返回；只能通过 `has_api_key` 判断是否已配置 |
 | 热加载 | 成功的写操作（`POST`、`PATCH`、`DELETE`）写库后立即从数据库重新加载 Router |
@@ -613,7 +673,8 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/upstreams `
       "model_code": "deepseek-flash",
       "upstream_model": "deepseek-flash",
       "upstream_id": 1,
-      "enabled": true
+      "enabled": true,
+      "status": "enabled"
     }
   ]
 }
@@ -675,7 +736,8 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
   "model_code": "gpt-4o-mini-promo",
   "upstream_model": "gpt-4o-mini",
   "upstream_id": 2,
-  "enabled": true
+  "enabled": true,
+  "status": "enabled"
 }
 ```
 
@@ -732,7 +794,8 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
   "model_code": "gpt-4o-mini-promo",
   "upstream_model": "gpt-4o",
   "upstream_id": 2,
-  "enabled": true
+  "enabled": true,
+  "status": "enabled"
 }
 ```
 
@@ -761,6 +824,111 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
 
 ---
 
+#### POST /admin/models/test
+
+**Tag**: Admin API · **操作 ID**: `testModel` · **鉴权**: AdminAPIKey
+
+测试指定上游和模型名能否返回 OK。网关会向该上游发送一次非流式的 OpenAI 兼容 Chat Completions 请求，提示词固定为 `返回OK`。
+
+该接口直接接收上游 id 和实际上游模型名，**不要求 `ai_models` 中已经存在对应记录**；适合在保存模型前验证，也可以测试已保存模型（传它的 `upstream_id` 与 `upstream_model`）。启用或禁用状态的上游都可以测试。
+
+**请求体：TestModelRequest**
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `upstream_id` | integer (uint64) | 是 | 已存在的上游 id |
+| `model` | string | 是 | 实际发给上游的模型名（对应 `ai_models.upstream_model`，不是客户端展示的 `model_code`） |
+
+**请求示例**
+
+```json
+{
+  "upstream_id": 1,
+  "model": "deepseek-chat"
+}
+```
+
+**响应：HTTP 200（测试完成）**
+
+只要请求字段合法且上游存在，无论测试通过还是失败都返回 `200`，通过 `ok` 表示结论：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `ok` | boolean | 是 | 测试是否通过：上游返回 2xx、解析出 assistant 文本且回复符合 OK 判定 |
+| `upstream_id` | integer (uint64) | 是 | 请求的上游 id |
+| `model` | string | 是 | 请求的上游模型名 |
+| `reply` | string | 是 | 上游返回的 assistant 文本；失败时可能为空字符串 |
+| `error` | string | 否 | 失败原因；成功时省略 |
+| `status_code` | integer | 否 | 上游 HTTP 状态码；未收到上游响应时省略 |
+| `latency_ms` | integer | 是 | 本次测试总耗时（毫秒） |
+
+**成功响应示例**
+
+```json
+{
+  "ok": true,
+  "upstream_id": 1,
+  "model": "deepseek-chat",
+  "reply": "OK",
+  "status_code": 200,
+  "latency_ms": 812
+}
+```
+
+**失败响应示例**
+
+```json
+{
+  "ok": false,
+  "upstream_id": 1,
+  "model": "bad-model",
+  "reply": "",
+  "error": "upstream returned status 404",
+  "status_code": 404,
+  "latency_ms": 120
+}
+```
+
+可能的 `error` 值包括：
+
+- `upstream authentication failed`：上游返回 401/403；
+- `upstream returned status N`：上游返回其他非 2xx 状态；
+- `upstream request failed` / `upstream request timed out`：网络错误或超时；
+- `upstream is not configured`：上游未配置 API Key；
+- `invalid upstream response JSON` / `upstream response has no choices` / `upstream response has no assistant content`：上游响应无法提取文本；
+- `upstream reply did not match OK`：上游可访问，但回复不是 OK。
+
+**OK 判定规则**
+
+`ok=true` 需要同时满足：
+
+1. 上游 HTTP 状态为 2xx；
+2. 响应中包含 `choices[0].message.content` 文本且非空；
+3. 文本去除首尾空白、包裹的常见引号及结尾标点（`.`、`!`、`！`、`。`）后，忽略大小写等于 `OK`。
+
+例如 `OK`、` ok `、`OK!`、`"OK"` 通过；`Hello`、`Not OK` 不通过。
+
+**非 200 错误**
+
+以下错误表示测试请求本身没有执行：
+
+| 状态码 | 示例 `error` | 触发条件 |
+| --- | --- | --- |
+| `400` | `upstream_id is required` / `model is required` | 缺少必需字段 |
+| `400` | `invalid JSON body` | JSON 非法、未知字段等 |
+| `401` | `invalid or missing API key` | 管理 Key 缺失或无效 |
+| `404` | `upstream not found` | upstream_id 不存在 |
+| `413` | `request body too large` | 请求体超过 1 MiB |
+| `500` | `internal server error` | 查询上游失败等内部错误 |
+
+说明：
+
+- 每次调用都会真实请求上游，可能产生 token 消耗；
+- 最长等待上游响应 60 秒；
+- 测试结果不会写入 `request_logs`。
+
+---
+
 ### 6.4 管理接口错误消息参考
 
 | 状态码 | 典型 `error` 消息 | 触发场景 |
@@ -773,7 +941,9 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
 | `400` | `model_code is required` / `model_code must not be empty` | 模型代号缺失或为空 |
 | `400` | `upstream_model must not be empty` | 更新模型时把 `upstream_model` 传成空字符串 |
 | `400` | `upstream_id is required` / `upstream_id must be greater than 0` | 模型缺少上游 id 或 id 非法 |
+| `400` | `model is required` | 模型测试接口缺少 model 字段 |
 | `400` | `upstream not found` | 模型引用的上游不存在 |
+| `404` | `upstream not found` | 模型测试接口的 upstream_id 不存在 |
 | `400` | `cannot enable a model for a disabled upstream` | 模型启用但关联上游已禁用 |
 | `400` | `no fields to update` | PATCH 请求体为空对象 |
 | `401` | `invalid or missing API key` | 管理 Key 缺失或错误 |
@@ -852,7 +1022,8 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
 | `model_code` | string | 是 | 客户端展示/请求使用的模型代号，唯一 |
 | `upstream_model` | string | 是 | 实际发给上游的模型名 |
 | `upstream_id` | integer (uint64) | 是 | 关联的上游 id |
-| `enabled` | boolean | 是 | 是否启用 |
+| `enabled` | boolean | 是 | 是否启用（可写状态） |
+| `status` | string | 是 | 只读派生字段：`enabled` 或 `disabled`，对应 `enabled` 的值 |
 
 ### ModelCreateRequest
 
@@ -877,6 +1048,30 @@ $body | curl.exe -sS -X POST http://localhost:8080/admin/models `
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `models` | array&lt;Model&gt; | 是 | 全部模型路由，按 id 升序 |
+
+### AvailableModelListResponse
+
+`GET /v1/models` 的响应。只包含启用上游下的启用模型，按上游分组。
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `upstreams` | array&lt;AvailableUpstreamGroup&gt; | 是 | 上游分组；没有可用模型的上游不会出现 |
+
+### AvailableUpstreamGroup
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `id` | integer (uint64) | 是 | 上游 id |
+| `name` | string | 是 | 上游名称 |
+| `protocol` | string | 是 | 上游协议，当前为 `openai` |
+| `models` | array&lt;AvailableModelItem&gt; | 是 | 该上游下启用的模型，按模型 id 升序 |
+
+### AvailableModelItem
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `model_code` | string | 是 | 客户端请求使用的模型代号 |
+| `upstream_model` | string | 是 | 实际发给上游的模型名 |
 
 ### TokenUsage
 
@@ -925,18 +1120,21 @@ export default {
 
 管理页面初始化：
 
-1. `GET /admin/upstreams` 和 `GET /admin/models` 并行加载当前配置；
+1. `GET /admin/upstreams` 和 `GET /admin/models` 并行加载当前配置；模型对象的 `enabled` 是可写状态，`status` 是便于展示的只读状态字符串；
 2. 新增上游：`POST /admin/upstreams`，从响应拿到上游 `id`；
 3. 新增模型：`POST /admin/models`，填 `model_code`、`upstream_model`（可省略，默认等于 `model_code`）和上一步的 `upstream_id`；
-4. 每次写操作成功后可以直接刷新列表；服务端已经热加载，无需重启；
-5. 如果写操作返回 `500` 且消息包含 `reload failed`，提示用户配置已保存但尚未生效，重新加载查询后修正配置。
+4. 测试模型：`POST /admin/models/test`，传 `upstream_id` 和上游模型名（请求字段 `model`，即模型记录里的 `upstream_model`），结果看 `ok`；
+5. 启用/禁用/删除模型：`PATCH /admin/models/{id}` 传 `{"enabled":true}` 或 `{"enabled":false}`，`DELETE /admin/models/{id}` 删除；
+6. 每次写操作成功后可以直接刷新列表；服务端已经热加载，无需重启；
+7. 如果写操作返回 `500` 且消息包含 `reload failed`，提示用户配置已保存但尚未生效，重新加载查询后修正配置。
 
 聊天页面：
 
-1. 请求 `POST /v1/chat/completions`，`model` 填模型列表里启用的 `model_code`；
-2. 非流式读取 JSON 的 `choices[0].message.content` 和可选 `usage`；
-3. 流式请求用 `stream: true`，通过 `fetch` 的 `ReadableStream` 读取 SSE，处理 `data: ` 行与 `[DONE]`；
-4. 错误处理先看 HTTP 状态码，再解析 `error` 字段；`401` 说明客户端 Key 错误，`400 unsupported model` 说明模型未配置或已禁用。
+1. 用 `GET /v1/models`（客户端 Key）加载当前可用模型，按上游分组渲染模型选择器；选项值用 `model_code`；
+2. 请求 `POST /v1/chat/completions`，`model` 填选择的 `model_code`；
+3. 非流式读取 JSON 的 `choices[0].message.content` 和可选 `usage`；
+4. 流式请求用 `stream: true`，通过 `fetch` 的 `ReadableStream` 读取 SSE，处理 `data: ` 行与 `[DONE]`；
+5. 错误处理先看 HTTP 状态码，再解析 `error` 字段；`401` 说明客户端 Key 错误，`400 unsupported model` 说明模型未配置或已禁用。
 
 ### 8.4 SSE 处理要点
 
@@ -952,6 +1150,8 @@ export default {
 - 聊天请求只强制校验 `model`；`messages` 等字段由上游校验，错误消息也可能来自上游。
 - 上游返回的 `401/403` 会被网关转成 `502`，不要把它当作前端 Key 失效。
 - 上游其他错误状态码会被原样透传，响应体不保证符合网关的 `ErrorResponse`。
+- `GET /v1/models` 只返回启用的上游和启用的模型，不能用来查询禁用状态的模型；模型管理请使用 `/admin/models`。
+- `POST /admin/models/test` 每次都会真实请求上游，可能产生 token 消耗；测试结果不缓存、不写入数据库。
 - 管理接口没有分页、没有按 id 查询单条记录的接口、没有批量操作。
 - 当前没有请求日志查询接口，后台页面暂时无法从网关 API 拉取历史用量；`request_logs` 只写库。
 
@@ -963,7 +1163,7 @@ export default {
 
 | 期望能力 | 当前状态 |
 | --- | --- |
-| `GET /v1/models`（客户端查询模型列表） | 未实现；管理接口 `GET /admin/models` 可查看全部模型，但需要管理 Key |
+| 模型可用性自动巡检 / 健康状态持久化 | 未实现；当前只有手动调用 `POST /admin/models/test`，测试结果不写入数据库 |
 | 请求日志 / 用量查询 | 未实现；`request_logs` 只写入数据库 |
 | 用户、用户 API Key、额度与计费 | 未实现；当前只有一对客户端/管理固定 Key |
 | 基于模型代号的优惠定价 / 费用计算 | 未实现；目前只支持把多个 `model_code` 映射到同一个 `upstream_model` |

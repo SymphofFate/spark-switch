@@ -262,6 +262,9 @@ func TestAdminUpstreamAndModelLifecycle(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), `"upstream_model":"deepseek-flash"`) {
 		t.Fatalf("创建模型响应缺少 upstream_model 默认值: %s", rec.Body.String())
 	}
+	if !strings.Contains(rec.Body.String(), `"status":"enabled"`) {
+		t.Fatalf("创建模型响应缺少 status=enabled: %s", rec.Body.String())
+	}
 	if got := adminStore.models[1].UpstreamModel; got != "deepseek-flash" {
 		t.Fatalf("未传 upstream_model 时应默认等于 model_code，实际 = %q", got)
 	}
@@ -294,6 +297,9 @@ func TestAdminUpstreamAndModelLifecycle(t *testing.T) {
 	rec = doAdminRequest(t, handler, http.MethodPatch, "/admin/models/1", testAdminAPIKey, `{"enabled":false}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("更新模型状态码 = %d，期望 200，响应体: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"status":"disabled"`) {
+		t.Fatalf("禁用模型响应缺少 status=disabled: %s", rec.Body.String())
 	}
 	if adminStore.models[1].Enabled {
 		t.Fatal("模型应已被禁用")

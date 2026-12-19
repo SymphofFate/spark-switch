@@ -82,6 +82,14 @@ func NewClient(cfg Config) (*Client, error) {
 	}, nil
 }
 
+// CloseIdleConnections 关闭该客户端当前的空闲 HTTP 连接。
+// 用于一次性临时客户端（例如模型可用性测试），避免每次测试都留下连接池。
+func (c *Client) CloseIdleConnections() {
+	if c != nil && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+}
+
 // newHTTPClient 创建复用的 HTTP 客户端。
 //
 // 超时策略是这个项目很重要的一部分：
